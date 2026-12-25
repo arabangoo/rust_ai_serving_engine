@@ -1,0 +1,28 @@
+name: ci
+
+# Build and test every push and pull request. The GPU kernel tests need a
+# real adapter and stay opt-in (`cargo test -- --ignored`).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Check Python binding
+        run: cargo check -p rust-ai-serving-engine-python --features python --locked

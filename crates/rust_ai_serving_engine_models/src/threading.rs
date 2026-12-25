@@ -18,24 +18,43 @@
 
 use std::sync::Once;
 
-/// Applies the decode thread-count default once per process. Must run
-/// before the first generation (the barrier pool is created lazily on the
-/// first quantized matmul / decode attention call and never resized).
-pub fn apply_decode_thread_default() {
-    static ONCE: Once = Once::new();
+static ONCE: Once = Once::new();
+
+/// Applies the decode thread-count default once per process by setting
+/// `CANDLE_NUM_THREADS` (Candle exposes no other way to size its pool).
+/// Must run before the first generation: the barrier pool is created
+/// lazily on the first quantized matmul and never resized.
+///
+/// # Safety
+///
+/// Writing the process environment is always sound on Windows. On every
+/// other OS it is only sound while no other thread reads or writes the
+/// environment, so call this from single-threaded startup: the top of
+/// `main`, before an async runtime or thread pool exists.
+pub unsafe fn init_decode_thread_default() {
     ONCE.call_once(|| {
         if std::env::var_os("CANDLE_NUM_THREADS").is_some() {
-            return; // 사용자 명시 설정 존중
+            return; // an explicit setting always wins
         }
         let physical = num_cpus::get_physical();
         if physical >= 12 {
             let capped = physical - 4;
-            // SAFETY: 모델 로드 시점(첫 생성 전)에 1회 호출된다. 표준 라이브러리의
-            // env 접근은 내부 잠금으로 직렬화되며, 이 시점에는 엔진이 만든 워커
-            // 스레드가 아직 없다 (barrier pool 은 첫 추론에서 lazy 생성).
+            // SAFETY: upheld by this function's contract.
             unsafe { std::env::set_var("CANDLE_NUM_THREADS", capped.to_string()) };
         }
     });
+}
+
+/// Load-time hook. Model loads can happen on worker threads (an HTTP
+/// handler, a Python host), where writing the environment is only sound on
+/// Windows; elsewhere this is a no-op and the default must have been applied
+/// at startup through [`init_decode_thread_default`].
+pub fn apply_decode_thread_default() {
+    // SAFETY: `set_var` is sound on Windows regardless of other threads.
+    #[cfg(windows)]
+    unsafe {
+        init_decode_thread_default()
+    };
 }
 
 #[cfg(test)]

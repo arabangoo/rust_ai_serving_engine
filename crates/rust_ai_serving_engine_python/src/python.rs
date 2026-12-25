@@ -1,15 +1,18 @@
 use std::{
     collections::HashMap,
-    sync::{OnceLock, PoisonError},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use rust_ai_serving_engine_core::{
-    DevicePreference, GenerationConfig, HuggingFaceHub, ModelKind, ModelRegistry, RuntimeDevice,
-    generate, generate_with,
+    DevicePreference, GenerationConfig, HuggingFaceHub, ModelKind, ModelRegistry, Result,
+    RuntimeDevice, random_seed,
 };
-use rust_ai_serving_engine_models::{ChatMessage, LlamaGgufDecoder, LocalTokenizer, SessionCache};
+use rust_ai_serving_engine_models::{
+    ChatMessage, LlamaGgufDecoder, LocalTokenizer, ModelSession, SessionCache, generate_text,
+};
 
 /// Loaded models are cached for the lifetime of the Python process so that
 /// repeated generate calls skip re-hashing and re-loading multi-gigabyte
@@ -171,13 +174,73 @@ fn probe_runtime(device: &str) -> PyResult<String> {
     ))
 }
 
+/// Collects the sampling arguments shared by every generate function.
+#[allow(clippy::too_many_arguments)]
+fn sampling(
+    max_tokens: usize,
+    temperature: f32,
+    top_k: Option<usize>,
+    seed: Option<u64>,
+    stop_tokens: Vec<u32>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    repetition_penalty: f32,
+) -> GenerationConfig {
+    GenerationConfig {
+        max_tokens,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        repetition_penalty,
+        seed: seed.unwrap_or_else(random_seed),
+        stop_tokens,
+        ..GenerationConfig::default()
+    }
+}
+
+/// Polls Python for a pending signal, so Ctrl-C interrupts a generation. Only
+/// the main thread receives signals; elsewhere this never touches the GIL.
+struct SignalPoll {
+    main_thread: bool,
+    last: Instant,
+    raised: Option<PyErr>,
+}
+
+impl SignalPoll {
+    fn new(py: Python<'_>) -> Self {
+        let main_thread = py.import("threading").and_then(|threading| {
+            let current = threading.call_method0("current_thread")?;
+            Ok(current.is(&threading.call_method0("main_thread")?))
+        });
+        Self {
+            main_thread: main_thread.unwrap_or(false),
+            last: Instant::now(),
+            raised: None,
+        }
+    }
+
+    fn cancelled(&mut self) -> bool {
+        if self.main_thread && self.last.elapsed() >= Duration::from_millis(100) {
+            self.last = Instant::now();
+            self.raised = Python::with_gil(|py| py.check_signals()).err();
+        }
+        self.raised.is_some()
+    }
+
+    fn finish(self) -> PyResult<()> {
+        self.raised.map_or(Ok(()), Err)
+    }
+}
+
 /// Generates text from a local Llama or Mistral compatible GGUF file.
 ///
 /// `weights` and `tokenizer` are deliberately explicit; registered model
 /// bundles should use `generate_registered_gguf` instead, which also caches
 /// the loaded model across calls.
 #[pyfunction]
-#[pyo3(signature = (weights, tokenizer, prompt, max_tokens=256, temperature=0.7, top_k=Some(40), seed=0, stop_tokens=Vec::new(), device="auto"))]
+#[pyo3(signature = (weights, tokenizer, prompt, max_tokens=256, temperature=0.7, top_k=Some(40), seed=None, stop_tokens=Vec::new(), device="auto", top_p=None, min_p=None, repetition_penalty=1.0, stop=Vec::new()))]
+#[allow(clippy::too_many_arguments)]
 fn generate_llama_gguf(
     py: Python<'_>,
     weights: &str,
@@ -186,40 +249,53 @@ fn generate_llama_gguf(
     max_tokens: usize,
     temperature: f32,
     top_k: Option<usize>,
-    seed: u64,
+    seed: Option<u64>,
     stop_tokens: Vec<u32>,
     device: &str,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    repetition_penalty: f32,
+    stop: Vec<String>,
 ) -> PyResult<String> {
     let device = parse_device_preference(device)?;
-    py.allow_threads(|| {
+    let config = sampling(
+        max_tokens,
+        temperature,
+        top_k,
+        seed,
+        stop_tokens,
+        top_p,
+        min_p,
+        repetition_penalty,
+    );
+    let mut signals = SignalPoll::new(py);
+    let output = py.allow_threads(|| {
         let tokenizer = LocalTokenizer::from_file(tokenizer).map_err(python_error)?;
-        let prompt_tokens = tokenizer.encode(prompt, true).map_err(python_error)?;
+        let prompt = tokenizer.encode(prompt, true).map_err(python_error)?;
         let runtime = RuntimeDevice::select(device).map_err(python_error)?;
         let mut decoder = LlamaGgufDecoder::load(weights, &runtime).map_err(python_error)?;
-        let config = with_eos(
-            GenerationConfig {
-                max_tokens,
-                temperature,
-                top_k,
-                seed,
-                stop_tokens,
-            },
-            rust_ai_serving_engine_core::TokenDecoder::eos_token(&decoder),
-        );
-        let generated =
-            generate(&mut decoder, &prompt_tokens, &config, || false).map_err(python_error)?;
-        tokenizer
-            .decode(&generated.tokens, true)
-            .map_err(python_error)
-    })
+        generate_text(
+            &mut decoder,
+            &tokenizer,
+            &prompt,
+            &config,
+            &stop,
+            || signals.cancelled(),
+            |_| true,
+        )
+        .map_err(python_error)
+    })?;
+    signals.finish()?;
+    Ok(output.text)
 }
 
 /// Generates through a registered GGUF model bundle using its model identifier.
 ///
 /// The loaded model is cached process-wide; the first call hashes and loads
-/// the weights, subsequent calls reuse them.
+/// the weights, subsequent calls reuse them and any prompt prefix they share.
 #[pyfunction]
-#[pyo3(signature = (store, id, prompt, max_tokens=256, temperature=0.7, top_k=Some(40), seed=0, stop_tokens=Vec::new(), device="auto"))]
+#[pyo3(signature = (store, id, prompt, max_tokens=256, temperature=0.7, top_k=Some(40), seed=None, stop_tokens=Vec::new(), device="auto", top_p=None, min_p=None, repetition_penalty=1.0, stop=Vec::new()))]
+#[allow(clippy::too_many_arguments)]
 fn generate_registered_gguf(
     py: Python<'_>,
     store: &str,
@@ -228,48 +304,37 @@ fn generate_registered_gguf(
     max_tokens: usize,
     temperature: f32,
     top_k: Option<usize>,
-    seed: u64,
+    seed: Option<u64>,
     stop_tokens: Vec<u32>,
     device: &str,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    repetition_penalty: f32,
+    stop: Vec<String>,
 ) -> PyResult<String> {
-    let device = parse_device_preference(device)?;
-    py.allow_threads(|| {
-        let registry = ModelRegistry::open(store).map_err(python_error)?;
-        let session = session_cache()
-            .get_or_load(&registry, id, device)
-            .map_err(python_error)?;
-        let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
-        let prompt_tokens = session
-            .tokenizer
-            .encode(prompt, true)
-            .map_err(python_error)?;
-        let config = with_eos(
-            GenerationConfig {
-                max_tokens,
-                temperature,
-                top_k,
-                seed,
-                stop_tokens,
-            },
-            session.eos_token,
-        );
-        let generated = generate(session.decoder.as_mut(), &prompt_tokens, &config, || false)
-            .map_err(python_error)?;
-        session
-            .tokenizer
-            .decode(&generated.tokens, true)
-            .map_err(python_error)
-    })
+    let config = sampling(
+        max_tokens,
+        temperature,
+        top_k,
+        seed,
+        stop_tokens,
+        top_p,
+        min_p,
+        repetition_penalty,
+    );
+    let encode = |session: &ModelSession| session.tokenizer.encode(prompt, true);
+    generate_registered(py, store, id, device, encode, &config, &stop, None)
 }
 
 /// Chat-completes through a registered GGUF model bundle.
 ///
 /// `messages` is a list of `{"role": ..., "content": ...}` dictionaries. The
-/// model's chat template (from its manifest or its architecture default) is
-/// applied before generation, and generation stops at the model's
-/// end-of-sequence token.
+/// model's chat template (named in its manifest, embedded in its file, or the
+/// default of its architecture) is applied before generation, and generation
+/// stops at the model's end-of-sequence token.
 #[pyfunction]
-#[pyo3(signature = (store, id, messages, max_tokens=256, temperature=0.7, top_k=Some(40), seed=0, device="auto"))]
+#[pyo3(signature = (store, id, messages, max_tokens=256, temperature=0.7, top_k=Some(40), seed=None, device="auto", top_p=None, min_p=None, repetition_penalty=1.0, stop=Vec::new()))]
+#[allow(clippy::too_many_arguments)]
 fn generate_chat_registered_gguf(
     py: Python<'_>,
     store: &str,
@@ -278,46 +343,26 @@ fn generate_chat_registered_gguf(
     max_tokens: usize,
     temperature: f32,
     top_k: Option<usize>,
-    seed: u64,
+    seed: Option<u64>,
     device: &str,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    repetition_penalty: f32,
+    stop: Vec<String>,
 ) -> PyResult<String> {
-    let device = parse_device_preference(device)?;
     let messages = parse_chat_messages(messages)?;
-    py.allow_threads(|| {
-        let registry = ModelRegistry::open(store).map_err(python_error)?;
-        let session = session_cache()
-            .get_or_load(&registry, id, device)
-            .map_err(python_error)?;
-        let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
-        let template = session.chat_template.ok_or_else(|| {
-            PyRuntimeError::new_err(
-                "no chat template is known for this model; \
-                 set chat_template in its manifest (chatml, llama3, or mistral)",
-            )
-        })?;
-        let prompt = template.render(&messages).map_err(python_error)?;
-        // The template spells out every special token itself.
-        let prompt_tokens = session
-            .tokenizer
-            .encode(&prompt, false)
-            .map_err(python_error)?;
-        let config = with_eos(
-            GenerationConfig {
-                max_tokens,
-                temperature,
-                top_k,
-                seed,
-                stop_tokens: Vec::new(),
-            },
-            session.eos_token,
-        );
-        let generated = generate(session.decoder.as_mut(), &prompt_tokens, &config, || false)
-            .map_err(python_error)?;
-        session
-            .tokenizer
-            .decode(&generated.tokens, true)
-            .map_err(python_error)
-    })
+    let config = sampling(
+        max_tokens,
+        temperature,
+        top_k,
+        seed,
+        Vec::new(),
+        top_p,
+        min_p,
+        repetition_penalty,
+    );
+    let encode = |session: &ModelSession| session.chat_prompt(&messages);
+    generate_registered(py, store, id, device, encode, &config, &stop, None)
 }
 
 /// Streams a chat completion through a registered GGUF model bundle.
@@ -331,7 +376,7 @@ fn generate_chat_registered_gguf(
 /// The generation loop runs with the GIL released; the GIL is re-acquired
 /// only for the duration of each callback invocation.
 #[pyfunction]
-#[pyo3(signature = (store, id, messages, on_delta, max_tokens=256, temperature=0.7, top_k=Some(40), seed=0, device="auto"))]
+#[pyo3(signature = (store, id, messages, on_delta, max_tokens=256, temperature=0.7, top_k=Some(40), seed=None, device="auto", top_p=None, min_p=None, repetition_penalty=1.0, stop=Vec::new()))]
 #[allow(clippy::too_many_arguments)]
 fn generate_chat_stream_registered_gguf(
     py: Python<'_>,
@@ -342,105 +387,116 @@ fn generate_chat_stream_registered_gguf(
     max_tokens: usize,
     temperature: f32,
     top_k: Option<usize>,
-    seed: u64,
+    seed: Option<u64>,
+    device: &str,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    repetition_penalty: f32,
+    stop: Vec<String>,
+) -> PyResult<String> {
+    let messages = parse_chat_messages(messages)?;
+    let config = sampling(
+        max_tokens,
+        temperature,
+        top_k,
+        seed,
+        Vec::new(),
+        top_p,
+        min_p,
+        repetition_penalty,
+    );
+    let encode = |session: &ModelSession| session.chat_prompt(&messages);
+    generate_registered(
+        py,
+        store,
+        id,
+        device,
+        encode,
+        &config,
+        &stop,
+        Some(on_delta),
+    )
+}
+
+/// Shared body of the registered-model functions.
+#[allow(clippy::too_many_arguments)]
+fn generate_registered(
+    py: Python<'_>,
+    store: &str,
+    id: &str,
+    device: &str,
+    encode: impl FnOnce(&ModelSession) -> Result<Vec<u32>> + Send,
+    config: &GenerationConfig,
+    stop: &[String],
+    on_delta: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let device = parse_device_preference(device)?;
+    let mut signals = SignalPoll::new(py);
+    let mut callback_error: Option<PyErr> = None;
+    let output = py.allow_threads(|| {
+        let session = open_session(store, id, device)?;
+        let prompt = encode(&session)?;
+        // Only an explicit `False` cancels; `None` and other values continue.
+        let on_text = |delta: &str| {
+            let Some(on_delta) = &on_delta else {
+                return true;
+            };
+            let kept_going = Python::with_gil(|py| {
+                let value = on_delta.call1(py, (delta,))?;
+                Ok(value.extract::<bool>(py).unwrap_or(true))
+            });
+            kept_going.unwrap_or_else(|error| {
+                callback_error = Some(error);
+                false
+            })
+        };
+        session.generate(&prompt, config, stop, || signals.cancelled(), on_text)
+    });
+    if let Some(error) = callback_error {
+        return Err(error);
+    }
+    signals.finish()?;
+    Ok(output.map_err(python_error)?.text)
+}
+
+fn open_session(store: &str, id: &str, device: DevicePreference) -> Result<Arc<ModelSession>> {
+    session_cache().get_or_load(&ModelRegistry::open(store)?, id, device)
+}
+
+/// Evaluates the beginning of a prompt once and stores the result on disk.
+///
+/// Give either `messages` (for chat: typically the system message holding a
+/// long document) or `prompt`. Later calls whose prompt starts the same way,
+/// in this or any other process using the store, skip evaluating that part.
+/// Returns the path of the snapshot file, which contains the prompt.
+#[pyfunction]
+#[pyo3(signature = (store, id, name, messages=None, prompt=None, device="auto"))]
+fn save_prompt_snapshot(
+    py: Python<'_>,
+    store: &str,
+    id: &str,
+    name: &str,
+    messages: Option<Vec<HashMap<String, String>>>,
+    prompt: Option<&str>,
     device: &str,
 ) -> PyResult<String> {
     let device = parse_device_preference(device)?;
-    let messages = parse_chat_messages(messages)?;
+    let messages = messages.map(parse_chat_messages).transpose()?;
+    if messages.is_some() == prompt.is_some() {
+        return Err(PyRuntimeError::new_err(
+            "give exactly one of messages and prompt",
+        ));
+    }
     py.allow_threads(|| {
-        let registry = ModelRegistry::open(store).map_err(python_error)?;
-        let session = session_cache()
-            .get_or_load(&registry, id, device)
-            .map_err(python_error)?;
-        let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
-        let template = session.chat_template.ok_or_else(|| {
-            PyRuntimeError::new_err(
-                "no chat template is known for this model; \
-                 set chat_template in its manifest (chatml, llama3, or mistral)",
-            )
-        })?;
-        let prompt = template.render(&messages).map_err(python_error)?;
-        // The template spells out every special token itself.
-        let prompt_tokens = session
-            .tokenizer
-            .encode(&prompt, false)
-            .map_err(python_error)?;
-        let config = with_eos(
-            GenerationConfig {
-                max_tokens,
-                temperature,
-                top_k,
-                seed,
-                stop_tokens: Vec::new(),
-            },
-            session.eos_token,
-        );
-
-        // Reborrow as a plain reference so decoder/tokenizer field borrows split.
-        let session = &mut *session;
-        let decoder = session.decoder.as_mut();
-        let tokenizer = &session.tokenizer;
-        let mut tokens: Vec<u32> = Vec::new();
-        let mut emitted = 0usize;
-        let mut callback_error: Option<PyErr> = None;
-        let mut decode_error: Option<rust_ai_serving_engine_core::EngineError> = None;
-
-        // Delivers `delta` to the Python callback. Ok(true) = keep generating.
-        // Only an explicit `False` return cancels; `None` and others continue.
-        let emit = |delta: &str| -> PyResult<bool> {
-            Python::with_gil(|py| {
-                let value = on_delta.call1(py, (delta,))?;
-                Ok(value.extract::<bool>(py).unwrap_or(true))
-            })
+        let session = open_session(store, id, device)?;
+        let prefix = match (&messages, prompt) {
+            (Some(messages), _) => session.chat_prefix(messages)?,
+            (None, prompt) => session.tokenizer.encode(prompt.unwrap_or_default(), true)?,
         };
-
-        generate_with(
-            decoder,
-            &prompt_tokens,
-            &config,
-            || false,
-            |token| {
-                tokens.push(token);
-                let full = match tokenizer.decode(&tokens, true) {
-                    Ok(full) => full,
-                    Err(error) => {
-                        decode_error = Some(error);
-                        return false;
-                    }
-                };
-                // An incomplete UTF-8 sequence at the tail means the next
-                // token carries the rest of the character; wait for it.
-                if full.ends_with('\u{FFFD}') {
-                    return true;
-                }
-                if full.len() > emitted {
-                    let delta = full[emitted..].to_owned();
-                    emitted = full.len();
-                    return match emit(&delta) {
-                        Ok(keep_going) => keep_going,
-                        Err(error) => {
-                            callback_error = Some(error);
-                            false
-                        }
-                    };
-                }
-                true
-            },
-        )
-        .map_err(python_error)?;
-
-        if let Some(error) = callback_error {
-            return Err(error);
-        }
-        if let Some(error) = decode_error {
-            return Err(python_error(error));
-        }
-        let text = tokenizer.decode(&tokens, true).map_err(python_error)?;
-        if text.len() > emitted {
-            emit(&text[emitted..])?;
-        }
-        Ok(text)
+        session.save_snapshot(name, &prefix)
     })
+    .map(|snapshot| snapshot.path.display().to_string())
+    .map_err(python_error)
 }
 
 /// Drops every cached model session, releasing their memory.
@@ -470,18 +526,14 @@ fn profiling_snapshot(reset: bool) -> PyResult<String> {
     Ok(rust_ai_serving_engine_models::profiling::snapshot(reset))
 }
 
-fn with_eos(mut config: GenerationConfig, eos_token: Option<u32>) -> GenerationConfig {
-    if let Some(eos) = eos_token {
-        if !config.stop_tokens.contains(&eos) {
-            config.stop_tokens.push(eos);
-        }
-    }
-    config
-}
-
 /// Python module exposed by maturin as `rust_ai_serving_engine`.
 #[pymodule]
 fn rust_ai_serving_engine(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Apply the decode thread-count default at import, before any model is
+    // loaded. SAFETY: always sound on Windows. Elsewhere it requires that no
+    // other thread touches the environment during import, the same
+    // condition under which Python code assigns to `os.environ`.
+    unsafe { rust_ai_serving_engine_models::threading::init_decode_thread_default() };
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_function(wrap_pyfunction!(import_model, module)?)?;
     module.add_function(wrap_pyfunction!(pull_model, module)?)?;
@@ -497,6 +549,7 @@ fn rust_ai_serving_engine(module: &Bound<'_, PyModule>) -> PyResult<()> {
         generate_chat_stream_registered_gguf,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(save_prompt_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(unload_models, module)?)?;
     module.add_function(wrap_pyfunction!(profiling_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(gpu_info, module)?)?;

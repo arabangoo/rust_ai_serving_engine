@@ -13,7 +13,12 @@ permissions:
   contents: read
 
 jobs:
+  # 테스트를 통과해야만 휠을 만들고 게시한다.
+  test:
+    uses: ./.github/workflows/ci.yml
+
   linux:
+    needs: test
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -27,7 +32,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          # zig 로 크로스 컴파일 — tokenizers 가 끌어오는 onig_sys 의 C 소스를
+          # zig 로 크로스 컴파일 — TLS 의존성 ring 의 C 소스를
           # aarch64 manylinux 에서 빌드하려면 zig cc 크로스 툴체인이 필요하다.
           args: --release --out dist --zig
           manylinux: auto
@@ -37,6 +42,7 @@ jobs:
           path: dist
 
   windows:
+    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +61,7 @@ jobs:
           path: dist
 
   macos:
+    needs: test
     runs-on: macos-latest
     strategy:
       matrix:
@@ -76,6 +83,7 @@ jobs:
           path: dist
 
   sdist:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

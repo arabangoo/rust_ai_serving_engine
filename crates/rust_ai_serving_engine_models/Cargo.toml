@@ -1,6 +1,6 @@
 ﻿[package]
 name = "rust-ai-serving-engine-models"
-version = "0.1.2"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -14,7 +14,11 @@ metal = ["rust-ai-serving-engine-core/metal", "candle-core/metal"]
 
 [dependencies]
 bytemuck = "1"
-half = "2"
+gemm = "0.19"
+half = { version = "2", features = ["bytemuck"] }
+memmap2 = "0.9"
+minijinja = { version = "3.1", features = ["json"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 candle-core.workspace = true
 candle-nn.workspace = true
 candle-transformers.workspace = true
@@ -23,4 +27,9 @@ pollster = "0.4"
 rayon.workspace = true
 wgpu = "30"
 rust-ai-serving-engine-core = { path = "../rust_ai_serving_engine_core" }
+serde.workspace = true
+sha2.workspace = true
 tokenizers.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

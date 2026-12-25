@@ -828,7 +828,11 @@ mod tests {
     /// 안에서 일치해야 한다 (연산 순서 차이로 비트 동일은 기대하지 않음).
     /// GPU 가 없는 환경(CI 등)에서는 조용히 통과한다 — CPU 회귀는
     /// qwen3_model 쪽 기존 테스트가 보증한다.
+    // Needs a real GPU adapter and a working driver; on some machines the
+    // driver aborts the process instead of returning an error. Run it on
+    // demand with `cargo test -- --ignored gpu_gemm_matches`.
     #[test]
+    #[ignore = "requires a GPU adapter; run explicitly with --ignored"]
     fn gpu_gemm_matches_cpu_dequant_reference() {
         // 옵트인 기본값이므로 테스트에서 명시 활성화
         unsafe { std::env::set_var("RASE_GPU", "1") };

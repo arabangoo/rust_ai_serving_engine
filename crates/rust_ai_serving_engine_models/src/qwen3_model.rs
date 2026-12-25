@@ -1,206 +1,51 @@
-//! Qwen3 GGUF forward pass with a hybrid prefill path.
+//! Qwen3 GGUF model: immutable weights shared by any number of sequences.
 //!
-//! Forked from candle-transformers 0.11 `quantized_qwen3` with one change:
-//! every quantized linear goes through [`HybridQMatMul`], which keeps the
-//! quantized kernel for decode (single token — memory-optimal) but switches
-//! to a transient dequantize + f32 GEMM for prefill (many tokens).
-//!
-//! Candle's quantized matmul streams and dequantizes the full weight matrix
-//! once per input row, so prefilling N prompt tokens costs N decode steps.
-//! The GEMM path dequantizes each layer's weights exactly once per forward
-//! call and multiplies all rows against it, which is how llama.cpp keeps
-//! prompt processing an order of magnitude faster than decoding. The
-//! dequantized weights are dropped immediately after the matmul, so resident
-//! memory does not grow (peak transient buffer is one weight matrix).
+//! Started as a fork of candle-transformers `quantized_qwen3`. The weights
+//! ([`Qwen3Model`]) take `&self`, everything a conversation adds lives in a
+//! [`SequenceState`], and the CPU path uses the attention kernel and KV
+//! storage of [`crate::kv`].
 
-use std::io::{Read, Seek};
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, PoisonError, RwLock},
+};
 
-use candle_core::cpu::kernels::VecOps;
-use candle_core::quantized::{QMatMul, QTensor, gguf_file};
-use candle_core::{DType, Device, Result, Storage, Tensor};
-use candle_nn::attention::cpu_flash::causal::causal_decode_f32_interleaved;
-use candle_nn::attention::{AttnMask, flash_attn};
-use candle_nn::kv_cache::{ConcatKvCache, InterleavedKvCache, RawInterleavedKvCache};
-use candle_nn::{Activation, Embedding, Module};
-use candle_transformers::quantized_nn::RmsNorm;
-use candle_transformers::utils::repeat_kv;
-use rayon::prelude::*;
+use candle_core::{
+    D, Device, Module, Result, Storage, Tensor,
+    quantized::{GgmlDType, QMatMul, QTensor},
+};
+use candle_transformers::{quantized_nn::RmsNorm, utils::repeat_kv};
 
-use crate::{gpu_gemm, profiling};
+use crate::{
+    cpu_ops::silu_mul,
+    gguf::GgufFile,
+    gpu_gemm,
+    kv::{KvDtype, KvStore},
+    profiling,
+};
 
-/// Prompt lengths at or above this use the dequantize + GEMM path.
-/// Below it, the per-row quantized kernel is cheaper than paying the
-/// fixed cost of one full weight dequantization. Break-even measured on a
-/// 16-core AVX2 laptop with Qwen3-4B q4_k_m: quantized ≈ 0.06-0.13 s/token,
-/// GEMM ≈ 4 s fixed + 0.02 s/token → crossover in the 40-100 token range.
-const PREFILL_GEMM_MIN_SEQ: usize = 64;
+/// Rows from which the opt-in GPU offload takes part in a matmul.
+const GPU_MIN_SEQ: usize = 64;
 
-/// Prompt lengths at or above this use the blocked causal attention kernel
-/// instead of candle's row-wise flash kernel. Short prompts keep candle's
-/// kernel (equivalent cost below a few hundred tokens).
-const PREFILL_BLOCKED_ATTN_MIN_SEQ: usize = 256;
+/// Rows from which matrices without a packed kernel are dequantized once and
+/// multiplied as f32. Measured crossover for Q3_K and Q5_K on AVX512: the
+/// quantized kernel is 2x faster at 64 rows and 0.7x at 512.
+const DEQUANT_MIN_SEQ: usize = 256;
 
-/// Query rows processed together per K/V pass in the blocked prefill kernel.
-/// Larger blocks amortize K/V reads further; 16 rows × d=128 keeps the
-/// per-task accumulator at 8 KB (L1-resident).
-const ATTN_QUERY_BLOCK: usize = 16;
-
-/// One streamed (score, v_row) online-softmax update. Port of candle-nn's
-/// crate-private `online_softmax_step` (Apache-2.0).
-#[inline(always)]
-fn online_softmax_step(score: f32, m: &mut f32, ssum: &mut f32, acc: &mut [f32], v_row: &[f32]) {
-    if score > *m {
-        let scale_old = (*m - score).exp();
-        for a in acc.iter_mut() {
-            *a *= scale_old;
-        }
-        *ssum = *ssum * scale_old + 1.0;
-        *m = score;
-        for (a, &e) in acc.iter_mut().zip(v_row) {
-            *a += e;
-        }
+/// Whether candle multiplies this type with a packed multi-row kernel. Those
+/// beat the dequantize + f32 GEMM path at every length measured (1.4x to 6x).
+fn has_packed_kernel(dtype: GgmlDType) -> bool {
+    use GgmlDType as D;
+    if cfg!(target_arch = "x86_64") {
+        matches!(dtype, D::Q4K | D::Q6K | D::Q8_0)
+    } else if cfg!(target_arch = "aarch64") {
+        matches!(dtype, D::Q4_0 | D::Q4K | D::Q5K | D::Q6K | D::Q8_0)
     } else {
-        let w = (score - *m).exp();
-        for (a, &e) in acc.iter_mut().zip(v_row) {
-            *a += e * w;
-        }
-        *ssum += w;
+        false
     }
 }
 
-/// Blocked causal flash attention for prefill (f32, batch 1, offset 0).
-///
-/// candle's CPU flash kernel streams the full K/V history once per query
-/// row, so prompt attention pays L² strided K/V reads (~13 µs/token²
-/// measured on Qwen3-4B). Processing `ATTN_QUERY_BLOCK` query rows per K/V
-/// pass reuses each K/V row across the whole block — same exact online
-/// softmax, a fraction of the memory traffic. No score matrix is ever
-/// materialized.
-///
-/// Layouts: `q` is `[h_q][l][d]`, `k`/`v` are `[h_kv][l][d]` (GQA shared),
-/// and the returned buffer is `[h_q][l][d]`.
-fn blocked_causal_prefill_f32(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    h_q: usize,
-    h_kv: usize,
-    l: usize,
-    d: usize,
-    scale: f32,
-) -> Vec<f32> {
-    let groups = h_q / h_kv;
-    let mut out = vec![0f32; h_q * l * d];
-    out.par_chunks_mut(l * d)
-        .enumerate()
-        .for_each(|(h, out_h)| {
-            let kv_h = h / groups;
-            let q_h = &q[h * l * d..(h + 1) * l * d];
-            let k_h = &k[kv_h * l * d..(kv_h + 1) * l * d];
-            let v_h = &v[kv_h * l * d..(kv_h + 1) * l * d];
-            out_h
-                .par_chunks_mut(ATTN_QUERY_BLOCK * d)
-                .enumerate()
-                .for_each(|(blk, out_blk)| {
-                    let q0 = blk * ATTN_QUERY_BLOCK;
-                    let rows = (l - q0).min(ATTN_QUERY_BLOCK);
-                    let mut m = [f32::NEG_INFINITY; ATTN_QUERY_BLOCK];
-                    let mut ssum = [0f32; ATTN_QUERY_BLOCK];
-                    let mut acc = vec![0f32; rows * d];
-                    // Causal bound of the last row in the block.
-                    for j in 0..(q0 + rows) {
-                        let k_row = &k_h[j * d..(j + 1) * d];
-                        let v_row = &v_h[j * d..(j + 1) * d];
-                        // Row i may attend to j only when q0 + i >= j.
-                        let first = j.saturating_sub(q0);
-                        for i in first..rows {
-                            let q_row = &q_h[(q0 + i) * d..(q0 + i + 1) * d];
-                            let mut score = 0f32;
-                            // SAFETY: q_row/k_row are both exactly `d` long.
-                            unsafe {
-                                f32::vec_dot(q_row.as_ptr(), k_row.as_ptr(), &mut score, d);
-                            }
-                            score *= scale;
-                            online_softmax_step(
-                                score,
-                                &mut m[i],
-                                &mut ssum[i],
-                                &mut acc[i * d..(i + 1) * d],
-                                v_row,
-                            );
-                        }
-                    }
-                    for i in 0..rows {
-                        let inv = if ssum[i] > 0.0 { 1.0 / ssum[i] } else { 0.0 };
-                        let dst = &mut out_blk[i * d..(i + 1) * d];
-                        let a = &acc[i * d..(i + 1) * d];
-                        for t in 0..d {
-                            dst[t] = a[t] * inv;
-                        }
-                    }
-                });
-        });
-    out
-}
-
-/// GQA-aware fused decode attention over the interleaved KV cache.
-///
-/// candle's decode kernel splits work by query head, so with `rk` query
-/// heads per KV head the same K/V rows are streamed `rk` times (4x traffic
-/// for Qwen3's 32/8 layout — candle only specializes rk == 2). This kernel
-/// parallelizes over KV heads instead: each task reads its K/V rows once
-/// and updates all `rk` query heads of the group in the same pass.
-fn gqa_decode_f32_interleaved(
-    q: &[f32],
-    kv: &[f32],
-    h_q: usize,
-    h_kv: usize,
-    d: usize,
-    kv_len: usize,
-    scale: f32,
-) -> Vec<f32> {
-    let rk = h_q / h_kv;
-    let kv_head_stride = 2 * d;
-    let kv_seq_stride = h_kv * kv_head_stride;
-    let mut out = vec![0f32; h_q * d];
-    out.par_chunks_mut(rk * d)
-        .enumerate()
-        .for_each(|(kv_h, out_grp)| {
-            let head_off = kv_h * kv_head_stride;
-            let mut m = vec![f32::NEG_INFINITY; rk];
-            let mut ssum = vec![0f32; rk];
-            let mut acc = vec![0f32; rk * d];
-            for pos in 0..kv_len {
-                let base = pos * kv_seq_stride + head_off;
-                let k_row = &kv[base..base + d];
-                let v_row = &kv[base + d..base + 2 * d];
-                for j in 0..rk {
-                    let q_row = &q[(kv_h * rk + j) * d..(kv_h * rk + j + 1) * d];
-                    let mut score = 0f32;
-                    // SAFETY: q_row/k_row are both exactly `d` long.
-                    unsafe { f32::vec_dot(q_row.as_ptr(), k_row.as_ptr(), &mut score, d) };
-                    score *= scale;
-                    online_softmax_step(
-                        score,
-                        &mut m[j],
-                        &mut ssum[j],
-                        &mut acc[j * d..(j + 1) * d],
-                        v_row,
-                    );
-                }
-            }
-            for j in 0..rk {
-                let inv = if ssum[j] > 0.0 { 1.0 / ssum[j] } else { 0.0 };
-                for t in 0..d {
-                    out_grp[j * d + t] = acc[j * d + t] * inv;
-                }
-            }
-        });
-    out
-}
-
-/// Quantized linear that picks its kernel by sequence length.
+/// Quantized linear that picks its kernel by weight type and row count.
 #[derive(Debug, Clone)]
 struct HybridQMatMul {
     quantized: QMatMul,
@@ -210,18 +55,16 @@ struct HybridQMatMul {
 }
 
 impl HybridQMatMul {
-    fn from_qtensor(weight: QTensor) -> Result<Self> {
-        let weight = Arc::new(weight);
-        let quantized = QMatMul::from_arc(weight.clone())?;
+    fn new(weight: Arc<QTensor>) -> Result<Self> {
         Ok(Self {
-            quantized,
+            quantized: QMatMul::from_arc(weight.clone())?,
             weight,
             gpu_weight: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
     /// CPU+GPU 하이브리드 분할 프리필 GEMM. 활성값 행(m)을 둘로 갈라 GPU 가
-    /// 앞쪽을, CPU(dequant + f32 GEMM)가 뒤쪽을 **동시에** 계산한다 — 각자
+    /// 앞쪽을, CPU(양자화 커널)가 뒤쪽을 **동시에** 계산한다 — 각자
     /// 단독으로는 패리티 속도라, 병렬 합산으로 GEMM 벽시계를 절반 근처로
     /// 내리는 것이 목적. GPU 미가용·비대상 dtype 이면 None(전량 CPU 폴백),
     /// GPU 런타임 실패 시 그 몫만 CPU 로 재계산해 정확성을 지킨다.
@@ -229,10 +72,12 @@ impl HybridQMatMul {
         let Some(ctx) = gpu_gemm::context() else {
             return Ok(None);
         };
-        if x.dtype() != DType::F32 {
+        if x.dtype() != candle_core::DType::F32 {
             return Ok(None);
         }
-        let gpu_weight = self.gpu_weight.get_or_init(|| ctx.upload_weight(&self.weight));
+        let gpu_weight = self
+            .gpu_weight
+            .get_or_init(|| ctx.upload_weight(&self.weight));
         let Some(gpu_weight) = gpu_weight.as_ref() else {
             return Ok(None);
         };
@@ -248,8 +93,8 @@ impl HybridQMatMul {
             _ => return Ok(None),
         };
 
-        // 분할비: CPU 몫에는 행수와 무관한 고정비(가중치 전체 역양자화)가 있어
-        // GPU 에 60% 를 주는 것이 실측상 균형점에 가깝다.
+        // 분할비 60% 는 CPU 몫이 역양자화 GEMM 이던 0.1.x 의 실측값이다. CPU 커널이
+        // 빨라진 0.2.0 에서는 GPU 장비에서 다시 재야 한다.
         let m_gpu = (m * 3 / 5 / 16) * 16; // GPU 타일(16행) 정렬
         if m_gpu == 0 {
             return Ok(None); // 너무 짧은 프리필은 전량 CPU
@@ -257,15 +102,11 @@ impl HybridQMatMul {
         let probe = profiling::probe();
         let (gpu_out, cpu_out) = std::thread::scope(|s| {
             let gpu_task = s.spawn(|| ctx.gemm(gpu_weight, &a[..m_gpu * hidden], m_gpu));
-            // CPU 몫 (뒤쪽 행) — 기존 dequant + f32 GEMM 경로
+            // CPU 몫 (뒤쪽 행) — 양자화 커널
             let cpu_res: Result<Tensor> = (|| {
-                let w = self.weight.dequantize(x.device())?;
-                let a_cpu = Tensor::from_slice(
-                    &a[m_gpu * hidden..],
-                    (m - m_gpu, hidden),
-                    x.device(),
-                )?;
-                a_cpu.matmul(&w.t()?)
+                let a_cpu =
+                    Tensor::from_slice(&a[m_gpu * hidden..], (m - m_gpu, hidden), x.device())?;
+                self.quantized.forward(&a_cpu)
             })();
             (gpu_task.join(), cpu_res)
         });
@@ -275,9 +116,11 @@ impl HybridQMatMul {
             Ok(Some(v)) => v,
             _ => {
                 // GPU 몫 실패 → 같은 행을 CPU 로 재계산 (unhealthy 마킹은 gemm 내부)
-                let w = self.weight.dequantize(x.device())?;
                 let a_gpu = Tensor::from_slice(&a[..m_gpu * hidden], (m_gpu, hidden), x.device())?;
-                a_gpu.matmul(&w.t()?)?.flatten_all()?.to_vec1::<f32>()?
+                self.quantized
+                    .forward(&a_gpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
             }
         };
         merged.extend(cpu_out.flatten_all()?.to_vec1::<f32>()?);
@@ -287,161 +130,276 @@ impl HybridQMatMul {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let seq = match *x.dims() {
-            [_, seq, _] => seq,
-            _ => 1,
-        };
-        if seq >= PREFILL_GEMM_MIN_SEQ && x.device().is_cpu() {
-            // Prefill 1순위: wgpu 오프로드 (양자화 가중치 GPU 상주 + 셰이더 역양자화)
-            if let Some(out) = self.forward_gpu(x)? {
-                return Ok(out);
-            }
-            // Prefill 2순위(CPU): dequantize the weights once, GEMM all rows.
-            let probe = profiling::probe();
-            let w = self.weight.dequantize(x.device())?; // [out, in] f32
-            profiling::commit(&profiling::phases().gemm_dequant_ns, probe);
-            let probe = profiling::probe();
-            let (b, l, hidden) = x.dims3()?;
-            let flat = x.reshape((b * l, hidden))?;
-            let out = flat.matmul(&w.t()?)?.reshape((b, l, ()));
-            profiling::commit(&profiling::phases().gemm_matmul_ns, probe);
-            out
-        } else if seq == 1 {
+        let phases = profiling::phases();
+        let seq = x.dim(D::Minus2)?;
+        if seq == 1 {
             let probe = profiling::probe();
             let out = self.quantized.forward(x);
-            profiling::commit(&profiling::phases().decode_matvec_ns, probe);
-            out
-        } else {
-            self.quantized.forward(x)
+            profiling::commit(&phases.decode_matvec_ns, probe);
+            return out;
         }
+        if x.device().is_cpu() {
+            if seq >= GPU_MIN_SEQ
+                && let Some(out) = self.forward_gpu(x)?
+            {
+                return Ok(out);
+            }
+            if seq >= DEQUANT_MIN_SEQ && !has_packed_kernel(self.weight.dtype()) {
+                let probe = profiling::probe();
+                let w = self.weight.dequantize(x.device())?; // [out, in] f32
+                profiling::commit(&phases.gemm_dequant_ns, probe);
+                let probe = profiling::probe();
+                let (b, l, hidden) = x.dims3()?;
+                let out = x
+                    .reshape((b * l, hidden))?
+                    .matmul(&w.t()?)?
+                    .reshape((b, l, ()));
+                profiling::commit(&phases.gemm_matmul_ns, probe);
+                return out;
+            }
+        }
+        let probe = profiling::probe();
+        let out = self.quantized.forward(x);
+        profiling::commit(&phases.gemm_matmul_ns, probe);
+        out
     }
 }
 
-pub struct Gguf<R: Read + Seek> {
-    ct: gguf_file::Content,
-    reader: R,
-    device: Device,
-}
-
-impl<R: Read + Seek> Gguf<R> {
-    pub fn new(ct: gguf_file::Content, reader: R, device: Device) -> Self {
-        Self { ct, reader, device }
-    }
-
-    fn qmatmul(&mut self, name: &str) -> Result<HybridQMatMul> {
-        let ws = self.ct.tensor(&mut self.reader, name, &self.device)?;
-        HybridQMatMul::from_qtensor(ws)
-    }
-
-    fn rms_norm(&mut self, name: &str, eps: f64) -> Result<RmsNorm> {
-        let ws = self.ct.tensor(&mut self.reader, name, &self.device)?;
-        RmsNorm::from_qtensor(ws, eps)
-    }
-
-    fn metadata(&self) -> &std::collections::HashMap<String, gguf_file::Value> {
-        &self.ct.metadata
-    }
-
-    fn tensor(&mut self, name: &str) -> Result<QTensor> {
-        self.ct.tensor(&mut self.reader, name, &self.device)
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct MlpWeights {
     gate_proj: HybridQMatMul,
     up_proj: HybridQMatMul,
     down_proj: HybridQMatMul,
-    act_fn: Activation,
 }
 
 impl MlpWeights {
-    fn new<R: Read + Seek>(gg: &mut Gguf<R>, prefix: &str) -> Result<Self> {
-        let gate_proj = gg.qmatmul(&format!("{prefix}.ffn_gate.weight"))?;
-        let up_proj = gg.qmatmul(&format!("{prefix}.ffn_up.weight"))?;
-        let down_proj = gg.qmatmul(&format!("{prefix}.ffn_down.weight"))?;
-        Ok(Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-            act_fn: Activation::Silu,
-        })
-    }
-
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.gate_proj.forward(x)?.apply(&self.act_fn)?;
+        let gate = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
-        let gated = (gate * up)?;
+        let gated = if x.device().is_cpu() {
+            let gated = with_f32(&gate, |gate| with_f32(&up, |up| silu_mul(gate, up)))??;
+            Tensor::from_vec(gated, gate.shape(), x.device())?
+        } else {
+            (gate.silu()? * up)?
+        };
         self.down_proj.forward(&gated)
     }
 }
 
-#[derive(Debug, Clone)]
-struct RotaryEmbedding {
-    sin: Tensor,
+/// Rows of the sin/cos table built up front. Longer prompts grow the table
+/// on demand, so a 262,144-token context does not cost table memory at load.
+const ROPE_INITIAL_POSITIONS: usize = 4096;
+
+#[derive(Debug)]
+struct RopeTable {
+    len: usize,
     cos: Tensor,
-    cos_f32: Vec<f32>,
-    sin_f32: Vec<f32>,
-    half_d: usize,
+    sin: Tensor,
+}
+
+/// Rotary position embedding with angles computed in f64.
+///
+/// The upstream implementation casts positions and inverse frequencies to
+/// the checkpoint dtype (F16 when `general.dtype` is absent, which is the
+/// case for common Qwen3 GGUF files) before multiplying. Half precision
+/// cannot hold the angle: phase errors reach 0.18 rad by position 1,024 and
+/// above 1 rad past 2,048, and positions from 65,520 on overflow to infinity
+/// and turn the whole row into NaN. Angles are therefore computed in f64 and
+/// only the final sin/cos values are stored as f32, matching the reference
+/// implementation, which never drops below f32 for this step.
+#[derive(Debug)]
+struct RotaryEmbedding {
+    inv_freq: Vec<f64>,
+    max_seq_len: usize,
+    device: Device,
+    table: RwLock<RopeTable>,
 }
 
 impl RotaryEmbedding {
     fn new(
-        dtype: DType,
         head_dim: usize,
         max_position_embeddings: usize,
         rope_theta: f64,
         dev: &Device,
     ) -> Result<Self> {
-        let dim = head_dim;
-        let max_seq_len = max_position_embeddings;
-        let inv_freq: Vec<_> = (0..dim)
+        let inv_freq: Vec<f64> = (0..head_dim)
             .step_by(2)
-            .map(|i| 1f32 / rope_theta.powf(i as f64 / dim as f64) as f32)
+            .map(|i| 1f64 / rope_theta.powf(i as f64 / head_dim as f64))
             .collect();
-        let inv_freq_len = inv_freq.len();
-        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?.to_dtype(dtype)?;
-        let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
-            .to_dtype(dtype)?
-            .reshape((max_seq_len, 1))?;
-        let freqs = t.matmul(&inv_freq)?;
-        let sin_t = freqs.sin()?;
-        let cos_t = freqs.cos()?;
-        let cos_f32 = cos_t
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let sin_f32 = sin_t
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
+        let initial = ROPE_INITIAL_POSITIONS.min(max_position_embeddings).max(1);
+        let table = Self::build_table(&inv_freq, initial, dev)?;
         Ok(Self {
-            sin: sin_t,
-            cos: cos_t,
-            cos_f32,
-            sin_f32,
-            half_d: dim / 2,
+            inv_freq,
+            max_seq_len: max_position_embeddings,
+            device: dev.clone(),
+            table: RwLock::new(table),
         })
+    }
+
+    fn build_table(inv_freq: &[f64], len: usize, dev: &Device) -> Result<RopeTable> {
+        let half_d = inv_freq.len();
+        let mut cos = Vec::with_capacity(len * half_d);
+        let mut sin = Vec::with_capacity(len * half_d);
+        for position in 0..len {
+            for freq in inv_freq {
+                let angle = position as f64 * freq;
+                cos.push(angle.cos() as f32);
+                sin.push(angle.sin() as f32);
+            }
+        }
+        Ok(RopeTable {
+            len,
+            cos: Tensor::from_vec(cos, (len, half_d), dev)?,
+            sin: Tensor::from_vec(sin, (len, half_d), dev)?,
+        })
+    }
+
+    /// Returns the f32 `(cos, sin)` rows for `seq_len` positions starting at
+    /// `offset`, growing the table when the request reaches past it.
+    fn rows(&self, offset: usize, seq_len: usize) -> Result<(Tensor, Tensor)> {
+        let needed = offset + seq_len;
+        if needed > self.max_seq_len {
+            candle_core::bail!(
+                "position {needed} is past the model context of {} tokens",
+                self.max_seq_len
+            );
+        }
+        {
+            let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
+            if needed <= table.len {
+                return Ok((
+                    table.cos.narrow(0, offset, seq_len)?,
+                    table.sin.narrow(0, offset, seq_len)?,
+                ));
+            }
+        }
+        let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        if needed > table.len {
+            let len = needed.next_power_of_two().min(self.max_seq_len);
+            *table = Self::build_table(&self.inv_freq, len, &self.device)?;
+        }
+        Ok((
+            table.cos.narrow(0, offset, seq_len)?,
+            table.sin.narrow(0, offset, seq_len)?,
+        ))
     }
 
     fn apply(&self, q: &Tensor, k: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
         let (_, _, seq_len, _) = q.dims4()?;
-        let cos = self.cos.narrow(0, offset, seq_len)?.to_dtype(q.dtype())?;
-        let sin = self.sin.narrow(0, offset, seq_len)?.to_dtype(q.dtype())?;
+        let (cos, sin) = self.rows(offset, seq_len)?;
+        let cos = cos.to_dtype(q.dtype())?;
+        let sin = sin.to_dtype(q.dtype())?;
         let q_embed = candle_nn::rotary_emb::rope(&q.contiguous()?, &cos, &sin)?;
         let k_embed = candle_nn::rotary_emb::rope(&k.contiguous()?, &cos, &sin)?;
         Ok((q_embed, k_embed))
     }
+}
 
-    #[inline]
-    fn cos_sin_at(&self, pos: usize) -> (&[f32], &[f32]) {
-        let start = pos * self.half_d;
-        let end = start + self.half_d;
-        (&self.cos_f32[start..end], &self.sin_f32[start..end])
+/// Keys and values of one layer.
+#[derive(Clone, Debug)]
+enum LayerKv {
+    /// CPU: chunked host storage read by the attention kernel.
+    Host(KvStore),
+    /// Other devices: `(keys, values)` shaped `(1, heads, len, dim)`.
+    Device(Option<(Tensor, Tensor)>),
+}
+
+impl LayerKv {
+    fn truncate(&mut self, len: usize) -> Result<()> {
+        match self {
+            Self::Host(store) => store.truncate(len),
+            Self::Device(kv) => {
+                *kv = match kv.take() {
+                    Some((k, v)) if len > 0 => Some((k.narrow(2, 0, len)?, v.narrow(2, 0, len)?)),
+                    _ => None,
+                };
+            }
+        }
+        Ok(())
     }
 }
 
-#[derive(Debug, Clone)]
+/// Everything one conversation adds to the shared weights: the tokens
+/// evaluated so far and their keys and values.
+///
+/// Cloning is cheap (storage is shared until written), which is how a second
+/// conversation continues from a common prefix.
+#[derive(Clone, Debug)]
+pub struct SequenceState {
+    tokens: Vec<u32>,
+    layers: Vec<LayerKv>,
+}
+
+impl SequenceState {
+    /// Tokens whose keys and values are stored, in order.
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Length of the prefix shared with `prompt`.
+    pub fn common_prefix(&self, prompt: &[u32]) -> usize {
+        common_prefix(&self.tokens, prompt)
+    }
+
+    /// Keeps the first `len` tokens.
+    pub fn truncate(&mut self, len: usize) -> Result<()> {
+        if len < self.tokens.len() {
+            for layer in &mut self.layers {
+                layer.truncate(len)?;
+            }
+            self.tokens.truncate(len);
+        }
+        Ok(())
+    }
+
+    /// Host memory in use, counting storage shared through `seen` once.
+    pub fn unique_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| match layer {
+                LayerKv::Host(store) => store.unique_bytes(seen),
+                LayerKv::Device(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Per-layer host storage, or None when the state lives on a GPU.
+    pub(crate) fn host_layers(&self) -> Option<Vec<&KvStore>> {
+        self.layers
+            .iter()
+            .map(|layer| match layer {
+                LayerKv::Host(store) => Some(store),
+                LayerKv::Device(_) => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn from_host_layers(tokens: Vec<u32>, layers: Vec<KvStore>) -> Self {
+        Self {
+            tokens,
+            layers: layers.into_iter().map(LayerKv::Host).collect(),
+        }
+    }
+}
+
+pub(crate) fn common_prefix(left: &[u32], right: &[u32]) -> usize {
+    left.iter().zip(right).take_while(|(a, b)| a == b).count()
+}
+
+/// Runs `f` on the f32 data of a contiguous CPU tensor.
+fn with_f32<T>(tensor: &Tensor, f: impl FnOnce(&[f32]) -> T) -> Result<T> {
+    let tensor = tensor.contiguous()?;
+    let (guard, layout) = tensor.storage_and_layout();
+    let Storage::Cpu(cpu) = &*guard else {
+        candle_core::bail!("expected a CPU tensor")
+    };
+    let start = layout.start_offset();
+    Ok(f(
+        &cpu.as_slice::<f32>()?[start..start + tensor.elem_count()]
+    ))
+}
+
+#[derive(Debug)]
 struct AttentionWeights {
     q_proj: HybridQMatMul,
     k_proj: HybridQMatMul,
@@ -449,289 +407,70 @@ struct AttentionWeights {
     o_proj: HybridQMatMul,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
-    num_heads: usize,
-    num_kv_heads: usize,
-    num_kv_groups: usize,
-    head_dim: usize,
-    hidden_size: usize,
-    rotary_emb: Arc<RotaryEmbedding>,
-    kv_cache: Option<ConcatKvCache>,
-    interleaved_cache: Option<InterleavedKvCache>,
-    raw_cache: Option<RawInterleavedKvCache>,
 }
 
 impl AttentionWeights {
-    #[allow(clippy::too_many_arguments)]
-    fn new<R: Read + Seek>(
-        gg: &mut Gguf<R>,
-        num_heads: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        rms_norm_eps: f64,
-        rotary_emb: Arc<RotaryEmbedding>,
-        device: &Device,
-        prefix: &str,
-    ) -> Result<Self> {
-        let num_kv_groups = num_heads / num_kv_heads;
-        let hidden_size = num_heads * head_dim;
+    fn forward(
+        &self,
+        shape: &KvShape,
+        rotary: &RotaryEmbedding,
+        x: &Tensor,
+        mask: Option<&Tensor>,
+        offset: usize,
+        kv: &mut LayerKv,
+    ) -> Result<Tensor> {
+        let (_, l, _) = x.dims3()?;
+        let (heads, kv_heads, dim) = (shape.query_heads, shape.kv_heads, shape.head_dim);
+        let split = |t: Tensor, heads: usize| t.reshape((1, l, heads, dim))?.transpose(1, 2);
 
-        let q_proj = gg.qmatmul(&format!("{prefix}.attn_q.weight"))?;
-        let k_proj = gg.qmatmul(&format!("{prefix}.attn_k.weight"))?;
-        let v_proj = gg.qmatmul(&format!("{prefix}.attn_v.weight"))?;
-        let o_proj = gg.qmatmul(&format!("{prefix}.attn_output.weight"))?;
+        let q = split(self.q_proj.forward(x)?, heads)?;
+        let k = split(self.k_proj.forward(x)?, kv_heads)?;
+        let v = split(self.v_proj.forward(x)?, kv_heads)?;
+        let q = self.q_norm.forward(&q.contiguous()?)?;
+        let k = self.k_norm.forward(&k.contiguous()?)?;
+        let (q, k) = rotary.apply(&q, &k, offset)?;
 
-        let q_norm = gg.rms_norm(&format!("{prefix}.attn_q_norm.weight"), rms_norm_eps)?;
-        let k_norm = gg.rms_norm(&format!("{prefix}.attn_k_norm.weight"), rms_norm_eps)?;
-
-        // CPU: interleaved + raw caches feed the flash-attention kernels.
-        // Other devices: standard concat KV cache.
-        let on_cpu = device.is_cpu();
-        let kv_cache = if on_cpu {
-            None
-        } else {
-            Some(ConcatKvCache::new(2))
-        };
-        let interleaved_cache = if on_cpu {
-            Some(InterleavedKvCache::new(head_dim))
-        } else {
-            None
-        };
-        let raw_cache = if on_cpu {
-            Some(RawInterleavedKvCache::new(num_kv_heads, head_dim, 4096))
-        } else {
-            None
-        };
-
-        Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            q_norm,
-            k_norm,
-            num_heads,
-            num_kv_heads,
-            num_kv_groups,
-            head_dim,
-            hidden_size,
-            rotary_emb,
-            kv_cache,
-            interleaved_cache,
-            raw_cache,
-        })
-    }
-
-    fn forward(&mut self, x: &Tensor, attn_mask: Option<&Tensor>, offset: usize) -> Result<Tensor> {
-        let (b, l, _) = x.dims3()?;
-
-        let q = self.q_proj.forward(x)?;
-        let k = self.k_proj.forward(x)?;
-        let v = self.v_proj.forward(x)?;
-
-        let q = q
-            .reshape((b, l, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let k = k
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = v
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-
-        let q_flat = q.flatten(0, 2)?;
-        let k_flat = k.flatten(0, 2)?;
-        let q_flat = self.q_norm.forward(&q_flat)?;
-        let k_flat = self.k_norm.forward(&k_flat)?;
-        let q = q_flat.reshape((b, self.num_heads, l, self.head_dim))?;
-        let k = k_flat.reshape((b, self.num_kv_heads, l, self.head_dim))?;
-
-        let (q, k) = self.rotary_emb.apply(&q, &k, offset)?;
-
-        if x.device().is_cpu() && b == 1 {
-            let scale = 1.0 / (self.head_dim as f32).sqrt();
-
-            if l == 1 && q.dtype() == DType::F32 {
-                // Fused single-token decode over the raw interleaved cache.
-                let q_cont = q.squeeze(0)?.squeeze(1)?.contiguous()?;
-                let (q_g, q_l) = q_cont.storage_and_layout();
-                let q_data: &[f32] = match &*q_g {
-                    Storage::Cpu(cpu) => &cpu.as_slice::<f32>()?[q_l.start_offset()..],
-                    _ => candle_core::bail!("Expected CPU storage"),
-                };
-
-                let k_cont = k.squeeze(0)?.squeeze(1)?.contiguous()?;
-                let (k_g, k_l) = k_cont.storage_and_layout();
-                let k_data: &[f32] = match &*k_g {
-                    Storage::Cpu(cpu) => &cpu.as_slice::<f32>()?[k_l.start_offset()..],
-                    _ => candle_core::bail!("Expected CPU storage"),
-                };
-
-                let v_cont = v.squeeze(0)?.squeeze(1)?.contiguous()?;
-                let (v_g, v_l) = v_cont.storage_and_layout();
-                let v_data: &[f32] = match &*v_g {
-                    Storage::Cpu(cpu) => &cpu.as_slice::<f32>()?[v_l.start_offset()..],
-                    _ => candle_core::bail!("Expected CPU storage"),
-                };
-
-                let k_len = self.num_kv_heads * self.head_dim;
-                let rc = self.raw_cache.as_mut().unwrap();
-                rc.write_kv(&k_data[..k_len], &v_data[..k_len]);
-
-                let kv_len = rc.len();
-                let q_len = self.num_heads * self.head_dim;
+        let context = match kv {
+            LayerKv::Host(store) => {
                 let probe = profiling::probe();
-                // rk > 2 (예: Qwen3-4B 의 32/8=4) 만 KV 1회 읽기 커널을 쓴다.
-                // rk == 2 는 candle 의 gqa2 특수화가 더 빠름을 실측 확인 (2026-07-21).
-                let ctx = if self.num_kv_groups > 2 {
-                    let out = gqa_decode_f32_interleaved(
-                        &q_data[..q_len],
-                        rc.data(),
-                        self.num_heads,
-                        self.num_kv_heads,
-                        self.head_dim,
-                        kv_len,
-                        scale,
-                    );
-                    Tensor::from_vec(out, (self.num_heads, 1usize, self.head_dim), x.device())?
+                with_f32(&k, |k| with_f32(&v, |v| store.append(k, v, l)))??;
+                let context = with_f32(&q, |q| store.attend(q, heads, l))?;
+                let phases = profiling::phases();
+                let counter = if l == 1 {
+                    &phases.decode_attn_ns
                 } else {
-                    causal_decode_f32_interleaved(
-                        &q_data[..q_len],
-                        rc.data(),
-                        self.num_heads,
-                        self.num_kv_heads,
-                        self.head_dim,
-                        kv_len,
-                        scale,
-                    )?
+                    &phases.attn_blocked_ns
                 };
-                profiling::commit(&profiling::phases().decode_attn_ns, probe);
-
-                let ctx = ctx.reshape((b, l, self.hidden_size))?;
-                self.o_proj.forward(&ctx)
-            } else {
-                // Prefill: populate the interleaved + raw caches for the
-                // subsequent fused decode steps (identical for both paths).
-                let ic = self.interleaved_cache.as_mut().unwrap();
-                let kv = ic.append(&k, &v)?;
-
-                {
-                    let k_cont = k.squeeze(0)?.transpose(0, 1)?.contiguous()?;
-                    let v_cont = v.squeeze(0)?.transpose(0, 1)?.contiguous()?;
-                    let (kg, kl) = k_cont.storage_and_layout();
-                    let k_d: &[f32] = match &*kg {
-                        Storage::Cpu(cpu) => &cpu.as_slice::<f32>()?[kl.start_offset()..],
-                        _ => candle_core::bail!("Expected CPU"),
-                    };
-                    let (vg, vl) = v_cont.storage_and_layout();
-                    let v_d: &[f32] = match &*vg {
-                        Storage::Cpu(cpu) => &cpu.as_slice::<f32>()?[vl.start_offset()..],
-                        _ => candle_core::bail!("Expected CPU"),
-                    };
-                    self.raw_cache.as_mut().unwrap().write_kv_batch(k_d, v_d, l);
-                }
-
-                if l >= PREFILL_BLOCKED_ATTN_MIN_SEQ && offset == 0 {
-                    // Long prefill: blocked causal kernel (see its docs).
-                    let q_c = q.contiguous()?; // (1, h_q, l, d)
-                    let k_c = k.contiguous()?; // (1, h_kv, l, d)
-                    let v_c = v.contiguous()?;
-                    let (qg, ql) = q_c.storage_and_layout();
-                    let q_d: &[f32] = match &*qg {
-                        Storage::Cpu(cpu) => &cpu.as_slice::<f32>()?[ql.start_offset()..],
-                        _ => candle_core::bail!("Expected CPU"),
-                    };
-                    let (kg, kl) = k_c.storage_and_layout();
-                    let k_d: &[f32] = match &*kg {
-                        Storage::Cpu(cpu) => &cpu.as_slice::<f32>()?[kl.start_offset()..],
-                        _ => candle_core::bail!("Expected CPU"),
-                    };
-                    let (vg, vl) = v_c.storage_and_layout();
-                    let v_d: &[f32] = match &*vg {
-                        Storage::Cpu(cpu) => &cpu.as_slice::<f32>()?[vl.start_offset()..],
-                        _ => candle_core::bail!("Expected CPU"),
-                    };
-                    let probe = profiling::probe();
-                    let out = blocked_causal_prefill_f32(
-                        q_d,
-                        k_d,
-                        v_d,
-                        self.num_heads,
-                        self.num_kv_heads,
-                        l,
-                        self.head_dim,
-                        scale,
-                    );
-                    profiling::commit(&profiling::phases().attn_blocked_ns, probe);
-                    let ctx =
-                        Tensor::from_vec(out, (self.num_heads, l, self.head_dim), x.device())?
-                            .transpose(0, 1)?
-                            .contiguous()?
-                            .reshape((b, l, self.hidden_size))?;
-                    self.o_proj.forward(&ctx)
-                } else {
-                    // Short prefill (or cache continuation): flash kernel.
-                    let kv_k = kv.narrow(2, 0, self.head_dim)?.unsqueeze(0)?;
-                    let kv_v = kv.narrow(2, self.head_dim, self.head_dim)?.unsqueeze(0)?;
-
-                    let q = q.transpose(1, 2)?.contiguous()?;
-                    let k = kv_k.contiguous()?;
-                    let v = kv_v.contiguous()?;
-
-                    let probe = profiling::probe();
-                    let ctx = flash_attn::<f32>(
-                        &q,
-                        &k,
-                        &v,
-                        scale,
-                        AttnMask::causal_with_offset(offset),
-                        None,
-                        None,
-                    )?;
-                    profiling::commit(&profiling::phases().attn_flash_ns, probe);
-                    let ctx = ctx.transpose(1, 2)?;
-                    let ctx = ctx.reshape((b, l, self.hidden_size))?;
-                    self.o_proj.forward(&ctx)
-                }
+                profiling::commit(counter, probe);
+                Tensor::from_vec(context, (1, l, heads * dim), x.device())?
             }
-        } else {
-            // Standard matmul attention (no flash kernels).
-            let (k, v) = self.kv_cache.as_mut().unwrap().append(&k, &v)?;
-
-            let k = repeat_kv(k, self.num_kv_groups)?.contiguous()?;
-            let v = repeat_kv(v, self.num_kv_groups)?.contiguous()?;
-
-            let scale = 1.0 / (self.head_dim as f64).sqrt();
-            let mut scores = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
-            if let Some(m) = attn_mask {
-                let scores_dtype = scores.dtype();
-                let mask = if m.dtype() != scores_dtype {
-                    m.to_dtype(scores_dtype)?
-                } else {
-                    m.clone()
+            LayerKv::Device(stored) => {
+                let (k, v) = match stored.take() {
+                    Some((old_k, old_v)) => (
+                        Tensor::cat(&[&old_k, &k], 2)?,
+                        Tensor::cat(&[&old_v, &v], 2)?,
+                    ),
+                    None => (k, v),
                 };
-                scores = scores.broadcast_add(&mask)?;
+                *stored = Some((k.clone(), v.clone()));
+                let k = repeat_kv(k, heads / kv_heads)?.contiguous()?;
+                let v = repeat_kv(v, heads / kv_heads)?.contiguous()?;
+                let mut scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)?
+                    * (1.0 / (dim as f64).sqrt()))?;
+                if let Some(mask) = mask {
+                    scores = scores.broadcast_add(&mask.to_dtype(scores.dtype())?)?;
+                }
+                candle_nn::ops::softmax_last_dim(&scores)?
+                    .matmul(&v)?
+                    .transpose(1, 2)?
+                    .reshape((1, l, heads * dim))?
             }
-            let probs = candle_nn::ops::softmax_last_dim(&scores)?;
-            let ctx = probs.matmul(&v)?;
-            let reshaped_ctx = ctx.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
-            self.o_proj.forward(&reshaped_ctx)
-        }
-    }
-
-    fn clear_kv_cache(&mut self) {
-        if let Some(c) = &mut self.kv_cache {
-            c.reset();
-        }
-        if let Some(c) = &mut self.interleaved_cache {
-            c.reset();
-        }
-        if let Some(c) = &mut self.raw_cache {
-            c.reset();
-        }
+        };
+        self.o_proj.forward(&context)
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct LayerWeights {
     self_attn: AttentionWeights,
     mlp: MlpWeights,
@@ -740,160 +479,215 @@ struct LayerWeights {
 }
 
 impl LayerWeights {
-    #[allow(clippy::too_many_arguments)]
-    fn new<R: Read + Seek>(
-        gg: &mut Gguf<R>,
-        num_attention_heads: usize,
-        num_key_value_heads: usize,
-        head_dim: usize,
-        rms_norm_eps: f64,
-        rotary: Arc<RotaryEmbedding>,
-        device: &Device,
-        layer_idx: usize,
-    ) -> Result<Self> {
-        let prefix = format!("blk.{layer_idx}");
-
-        let ln1 = gg.rms_norm(&format!("{prefix}.attn_norm.weight"), rms_norm_eps)?;
-        let ln2 = gg.rms_norm(&format!("{prefix}.ffn_norm.weight"), rms_norm_eps)?;
-        let self_attn = AttentionWeights::new(
-            gg,
-            num_attention_heads,
-            num_key_value_heads,
-            head_dim,
-            rms_norm_eps,
-            rotary,
-            device,
-            &prefix,
-        )?;
-        let mlp = MlpWeights::new(gg, &prefix)?;
+    fn load(gguf: &mut GgufFile, device: &Device, layer: usize, eps: f64) -> Result<Self> {
+        let linear = |gguf: &mut GgufFile, name: &str| {
+            let weight = gguf.tensor(&format!("blk.{layer}.{name}.weight"), device)?;
+            HybridQMatMul::new(Arc::new(weight))
+        };
+        let self_attn = AttentionWeights {
+            q_proj: linear(gguf, "attn_q")?,
+            k_proj: linear(gguf, "attn_k")?,
+            v_proj: linear(gguf, "attn_v")?,
+            o_proj: linear(gguf, "attn_output")?,
+            q_norm: rms_norm(
+                gguf,
+                device,
+                &format!("blk.{layer}.attn_q_norm.weight"),
+                eps,
+            )?,
+            k_norm: rms_norm(
+                gguf,
+                device,
+                &format!("blk.{layer}.attn_k_norm.weight"),
+                eps,
+            )?,
+        };
+        let mlp = MlpWeights {
+            gate_proj: linear(gguf, "ffn_gate")?,
+            up_proj: linear(gguf, "ffn_up")?,
+            down_proj: linear(gguf, "ffn_down")?,
+        };
         Ok(Self {
             self_attn,
             mlp,
-            ln1,
-            ln2,
+            ln1: rms_norm(gguf, device, &format!("blk.{layer}.attn_norm.weight"), eps)?,
+            ln2: rms_norm(gguf, device, &format!("blk.{layer}.ffn_norm.weight"), eps)?,
         })
-    }
-
-    fn forward(&mut self, x: &Tensor, mask: Option<&Tensor>, offset: usize) -> Result<Tensor> {
-        let h = self.ln1.forward(x)?;
-        let h = self.self_attn.forward(&h, mask, offset)?;
-        let x = (x + h)?;
-        let h2 = self.ln2.forward(&x)?;
-        let h2 = self.mlp.forward(&h2)?;
-        x + h2
-    }
-
-    fn clear_kv_cache(&mut self) {
-        self.self_attn.clear_kv_cache();
     }
 }
 
-/// Qwen3 GGUF weights with hybrid (quantized decode / GEMM prefill) linears.
-pub struct ModelWeights {
-    embed_tokens: Embedding,
+fn rms_norm(gguf: &mut GgufFile, device: &Device, name: &str, eps: f64) -> Result<RmsNorm> {
+    RmsNorm::from_qtensor(gguf.tensor(name, device)?, eps)
+}
+
+/// Shape of the keys and values a model stores per sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvShape {
+    pub layers: usize,
+    pub query_heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub dtype: KvDtype,
+}
+
+/// Loaded Qwen3 weights. Immutable, so one instance serves every sequence.
+#[derive(Debug)]
+pub struct Qwen3Model {
+    /// Looked up in quantized form; shared with `lm_head` for tied models.
+    embeddings: Arc<QTensor>,
     layers: Vec<LayerWeights>,
     norm: RmsNorm,
     lm_head: HybridQMatMul,
+    rotary: RotaryEmbedding,
+    shape: KvShape,
     device: Device,
-    dtype: DType,
+    context_length: usize,
 }
 
-impl ModelWeights {
-    pub fn from_gguf<R: Read + Seek>(
-        ct: gguf_file::Content,
-        reader: &mut R,
-        device: &Device,
-    ) -> Result<Self> {
-        let mut gg = Gguf::new(ct, reader, device.clone());
-        let md_get = |s: &str| match gg.metadata().get(s) {
-            None => candle_core::bail!("cannot find {s} in metadata"),
-            Some(v) => Ok(v),
+impl Qwen3Model {
+    pub fn load(gguf: &mut GgufFile, device: &Device, kv_dtype: KvDtype) -> Result<Self> {
+        let metadata = |gguf: &GgufFile, key: &str| match gguf.content.metadata.get(key) {
+            None => candle_core::bail!("cannot find {key} in metadata"),
+            Some(value) => Ok(value.clone()),
         };
-
-        let num_attention_heads = md_get("qwen3.attention.head_count")?.to_u32()? as usize;
-        let num_kv_heads = md_get("qwen3.attention.head_count_kv")?.to_u32()? as usize;
-        let head_dim = md_get("qwen3.attention.key_length")?.to_u32()? as usize;
-        let num_layers = md_get("qwen3.block_count")?.to_u32()? as usize;
-        let hidden_size = md_get("qwen3.embedding_length")?.to_u32()? as usize;
-        let max_position_embeddings = md_get("qwen3.context_length")?.to_u32()? as usize;
-        let rms_norm_eps = md_get("qwen3.attention.layer_norm_rms_epsilon")?.to_f32()? as f64;
-        let rope_freq_base = md_get("qwen3.rope.freq_base")?.to_f32()? as f64;
-
-        let dtype = match gg.metadata().get("general.dtype") {
-            Some(v) => match v.to_u32() {
-                Ok(0) => DType::F32,
-                Ok(1) => DType::F16,
-                _ => DType::F16,
-            },
-            None => DType::F16,
+        let integer = |gguf: &GgufFile, key: &str| -> Result<usize> {
+            Ok(metadata(gguf, key)?.to_u32()? as usize)
         };
-
-        let embed_tensor = gg.tensor("token_embd.weight")?;
-        let embed_tokens = Embedding::new(embed_tensor.dequantize(device)?, hidden_size);
-
-        let rotary = Arc::new(RotaryEmbedding::new(
-            dtype,
-            head_dim,
-            max_position_embeddings,
-            rope_freq_base,
-            device,
-        )?);
-
-        let mut layers = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
-            layers.push(LayerWeights::new(
-                &mut gg,
-                num_attention_heads,
-                num_kv_heads,
-                head_dim,
-                rms_norm_eps,
-                rotary.clone(),
-                device,
-                i,
-            )?);
+        let shape = KvShape {
+            layers: integer(gguf, "qwen3.block_count")?,
+            query_heads: integer(gguf, "qwen3.attention.head_count")?,
+            kv_heads: integer(gguf, "qwen3.attention.head_count_kv")?,
+            head_dim: integer(gguf, "qwen3.attention.key_length")?,
+            dtype: kv_dtype,
+        };
+        if shape.kv_heads == 0 || !shape.query_heads.is_multiple_of(shape.kv_heads) {
+            candle_core::bail!(
+                "{} query heads cannot share {} KV heads",
+                shape.query_heads,
+                shape.kv_heads
+            )
         }
+        let context_length = integer(gguf, "qwen3.context_length")?;
+        let eps = metadata(gguf, "qwen3.attention.layer_norm_rms_epsilon")?.to_f32()? as f64;
+        let theta = metadata(gguf, "qwen3.rope.freq_base")?.to_f32()? as f64;
 
-        let norm = gg.rms_norm("output_norm.weight", rms_norm_eps)?;
+        let embeddings = Arc::new(gguf.tensor("token_embd.weight", device)?);
+        let layers = (0..shape.layers)
+            .map(|layer| LayerWeights::load(gguf, device, layer, eps))
+            .collect::<Result<Vec<_>>>()?;
+        let norm = rms_norm(gguf, device, "output_norm.weight", eps)?;
         // Output projection, falling back to tied embeddings.
-        let lm_head_tensor = match gg.tensor("output.weight") {
-            Ok(tensor) => tensor,
-            Err(_) => gg.tensor("token_embd.weight")?,
+        let lm_head = if gguf.content.tensor_infos.contains_key("output.weight") {
+            Arc::new(gguf.tensor("output.weight", device)?)
+        } else {
+            embeddings.clone()
         };
-        let lm_head = HybridQMatMul::from_qtensor(lm_head_tensor)?;
         Ok(Self {
-            embed_tokens,
+            embeddings,
             layers,
             norm,
-            lm_head,
+            lm_head: HybridQMatMul::new(lm_head)?,
+            rotary: RotaryEmbedding::new(shape.head_dim, context_length, theta, device)?,
+            shape,
             device: device.clone(),
-            dtype,
+            context_length,
         })
     }
 
-    fn causal_mask(&self, b: usize, tgt: usize, offset: usize) -> Result<Tensor> {
-        let minf = f32::NEG_INFINITY;
-        let mask: Vec<_> = (0..tgt)
-            .flat_map(|i| (0..(tgt + offset)).map(move |j| if j <= i + offset { 0. } else { minf }))
-            .collect();
-        Tensor::from_slice(&mask, (b, 1, tgt, tgt + offset), &self.device)?.to_dtype(self.dtype)
+    /// Context length declared by the checkpoint (`qwen3.context_length`).
+    pub fn context_length(&self) -> usize {
+        self.context_length
     }
 
-    pub fn forward(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
+    pub fn kv_shape(&self) -> KvShape {
+        self.shape
+    }
+
+    /// An empty sequence for this model.
+    pub fn new_state(&self) -> SequenceState {
+        let layer = if self.device.is_cpu() {
+            LayerKv::Host(KvStore::new(
+                self.shape.dtype,
+                self.shape.kv_heads,
+                self.shape.head_dim,
+            ))
+        } else {
+            LayerKv::Device(None)
+        };
+        SequenceState {
+            tokens: Vec::new(),
+            layers: vec![layer; self.shape.layers],
+        }
+    }
+
+    /// Evaluates `tokens` after what `state` already holds. Returns the
+    /// logits of the last token when `want_logits` is set.
+    ///
+    /// On error the state is emptied, since layers may disagree on length.
+    pub fn forward(
+        &self,
+        state: &mut SequenceState,
+        tokens: &[u32],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let result = self.forward_inner(state, tokens, want_logits);
+        if result.is_err() {
+            *state = self.new_state();
+        }
+        result
+    }
+
+    fn forward_inner(
+        &self,
+        state: &mut SequenceState,
+        tokens: &[u32],
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
         let probe = profiling::probe();
-        let (b, l) = input.dims2()?;
-        let mut h = self.embed_tokens.forward(input)?;
-        // Mask materialization is skipped on CPU (kernels apply causality).
-        let causal_mask = if l == 1 || self.device.is_cpu() {
+        let (offset, l) = (state.tokens.len(), tokens.len());
+        if l == 0 {
+            candle_core::bail!("at least one token is required")
+        }
+        let ids = Tensor::from_slice(tokens, (1, l), &self.device)?;
+        let mut h = self.embeddings.embedding(&ids)?;
+        // The CPU kernel applies causality itself.
+        let mask = if l == 1 || self.device.is_cpu() {
             None
         } else {
-            Some(self.causal_mask(b, l, offset)?)
+            Some(candle_transformers::utils::build_additive_causal_mask(
+                l,
+                offset,
+                None,
+                &self.device,
+                candle_core::DType::F32,
+            )?)
         };
-        for layer in &mut self.layers {
-            h = layer.forward(&h, causal_mask.as_ref(), offset)?;
+        for (layer, kv) in self.layers.iter().zip(&mut state.layers) {
+            let attended = layer.self_attn.forward(
+                &self.shape,
+                &self.rotary,
+                &layer.ln1.forward(&h)?,
+                mask.as_ref(),
+                offset,
+                kv,
+            )?;
+            h = (h + attended)?;
+            let fed = layer.mlp.forward(&layer.ln2.forward(&h)?)?;
+            h = (h + fed)?;
         }
-        let h = self.norm.forward(&h)?;
-        let last_hidden = h.narrow(1, l - 1, 1)?;
-        let logits = self.lm_head.forward(&last_hidden)?.squeeze(1);
+        state.tokens.extend_from_slice(tokens);
+
+        let logits = if want_logits {
+            let last = self.norm.forward(&h.narrow(1, l - 1, 1)?.contiguous()?)?;
+            Some(
+                self.lm_head
+                    .forward(&last)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            )
+        } else {
+            None
+        };
         let phases = profiling::phases();
         if l == 1 {
             profiling::commit(&phases.decode_forward_ns, probe);
@@ -903,173 +697,39 @@ impl ModelWeights {
             profiling::count(&phases.prefill_calls, 1);
             profiling::count(&phases.prefill_tokens, l as u64);
         }
-        logits
-    }
-
-    pub fn clear_kv_cache(&mut self) {
-        for layer in &mut self.layers {
-            layer.clear_kv_cache();
-        }
+        Ok(logits)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::quantized::GgmlDType;
 
-    /// The blocked causal kernel must match a naive exact-softmax reference.
+    /// RoPE rows must match an f64 reference at positions where half
+    /// precision breaks down, and stay finite past the f16 overflow point.
     #[test]
-    fn blocked_causal_prefill_matches_reference() {
-        let (h_q, h_kv, l, d) = (4usize, 2usize, 37usize, 8usize);
-        let scale = 0.35f32;
-        let fill = |n: usize, phase: f32| -> Vec<f32> {
-            (0..n).map(|i| ((i as f32) * 0.37 + phase).sin()).collect()
-        };
-        let q = fill(h_q * l * d, 0.0);
-        let k = fill(h_kv * l * d, 1.3);
-        let v = fill(h_kv * l * d, 2.6);
-
-        let got = blocked_causal_prefill_f32(&q, &k, &v, h_q, h_kv, l, d, scale);
-
-        let groups = h_q / h_kv;
-        for h in 0..h_q {
-            let kv_h = h / groups;
-            for i in 0..l {
-                // Naive causal softmax attention for row (h, i).
-                let q_row = &q[(h * l + i) * d..(h * l + i + 1) * d];
-                let scores: Vec<f32> = (0..=i)
-                    .map(|j| {
-                        let k_row = &k[(kv_h * l + j) * d..(kv_h * l + j + 1) * d];
-                        q_row.iter().zip(k_row).map(|(a, b)| a * b).sum::<f32>() * scale
-                    })
-                    .collect();
-                let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-                let total: f32 = exps.iter().sum();
-                for t in 0..d {
-                    let want: f32 = (0..=i)
-                        .map(|j| {
-                            let v_row = &v[(kv_h * l + j) * d..(kv_h * l + j + 1) * d];
-                            exps[j] / total * v_row[t]
-                        })
-                        .sum();
-                    let have = got[(h * l + i) * d + t];
-                    assert!(
-                        (want - have).abs() < 1e-4,
-                        "mismatch at h={h} i={i} t={t}: want {want}, have {have}"
-                    );
-                }
+    fn rope_table_is_exact_at_long_positions() {
+        let (head_dim, theta) = (128usize, 5_000_000f64);
+        let rope = RotaryEmbedding::new(head_dim, 262_144, theta, &Device::Cpu).unwrap();
+        for position in [
+            0usize, 1, 1_024, 2_049, 4_095, 65_519, 65_520, 70_000, 262_143,
+        ] {
+            let (cos, sin) = rope.rows(position, 1).unwrap();
+            let cos = cos.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let sin = sin.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            for (index, (c, s)) in cos.iter().zip(&sin).enumerate() {
+                let angle = position as f64 / theta.powf((2 * index) as f64 / head_dim as f64);
+                assert!(c.is_finite() && s.is_finite(), "non-finite at {position}");
+                assert!((*c as f64 - angle.cos()).abs() < 1e-6, "cos at {position}");
+                assert!((*s as f64 - angle.sin()).abs() < 1e-6, "sin at {position}");
             }
         }
     }
 
-    /// The blocked kernel must agree with candle's flash kernel at the real
-    /// model dimensions (32 query heads, 8 KV heads, head_dim 128).
     #[test]
-    fn blocked_kernel_matches_candle_flash_at_model_dims() {
-        let (h_q, h_kv, l, d) = (32usize, 8usize, 300usize, 128usize);
-        let scale = 1.0 / (d as f32).sqrt();
-        let fill = |n: usize, phase: f32| -> Vec<f32> {
-            (0..n)
-                .map(|i| ((i as f32) * 0.61 + phase).sin() * 0.3)
-                .collect()
-        };
-        let q = fill(h_q * l * d, 0.0);
-        let k = fill(h_kv * l * d, 1.1);
-        let v = fill(h_kv * l * d, 2.2);
-
-        let got = blocked_causal_prefill_f32(&q, &k, &v, h_q, h_kv, l, d, scale);
-
-        // candle flash expects (B, S, H, D); ours is [h][l][d].
-        let device = Device::Cpu;
-        let to_bshd = |data: &[f32], h: usize| -> Tensor {
-            Tensor::from_vec(data.to_vec(), (1, h, l, d), &device)
-                .unwrap()
-                .transpose(1, 2)
-                .unwrap()
-                .contiguous()
-                .unwrap()
-        };
-        let q_t = to_bshd(&q, h_q);
-        let k_t = to_bshd(&k, h_kv);
-        let v_t = to_bshd(&v, h_kv);
-        let want = flash_attn::<f32>(
-            &q_t,
-            &k_t,
-            &v_t,
-            scale,
-            AttnMask::causal_with_offset(0),
-            None,
-            None,
-        )
-        .unwrap(); // (B, H, S, D)
-        let want: Vec<f32> = want.flatten_all().unwrap().to_vec1().unwrap();
-
-        let mut max_diff = 0f32;
-        for (a, b) in got.iter().zip(want.iter()) {
-            max_diff = max_diff.max((a - b).abs());
-        }
-        assert!(
-            max_diff < 1e-4,
-            "blocked kernel diverges from candle flash: max_diff={max_diff}"
-        );
-    }
-
-    /// The GQA decode kernel must match candle's decode kernel exactly
-    /// (same math, different work split).
-    #[test]
-    fn gqa_decode_matches_candle_kernel() {
-        let (h_q, h_kv, d, kv_len) = (8usize, 2usize, 16usize, 37usize); // rk = 4
-        let scale = 0.31f32;
-        let fill = |n: usize, phase: f32| -> Vec<f32> {
-            (0..n).map(|i| ((i as f32) * 0.53 + phase).sin()).collect()
-        };
-        let q = fill(h_q * d, 0.4);
-        let kv = fill(kv_len * h_kv * 2 * d, 1.9); // (S, H_kv, 2D) interleaved
-        let got = gqa_decode_f32_interleaved(&q, &kv, h_q, h_kv, d, kv_len, scale);
-        let want: Vec<f32> =
-            causal_decode_f32_interleaved(&q, &kv, h_q, h_kv, d, kv_len, scale)
-                .unwrap()
-                .flatten_all()
-                .unwrap()
-                .to_vec1()
-                .unwrap();
-        for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
-            assert!((a - b).abs() < 1e-5, "mismatch at {i}: {a} vs {b}");
-        }
-    }
-
-    /// The GEMM prefill path must agree with the quantized kernel within the
-    /// activation-quantization error of the quantized path itself.
-    #[test]
-    fn hybrid_prefill_matches_quantized_kernel() {
-        let device = Device::Cpu;
-        // Q4K 블록 크기(256)에 맞춰 in_dim 은 256 의 배수여야 한다.
-        // 값은 결정적으로 생성한다 — 시드 없는 randn 은 간헐 실패를 만든다.
-        let (out_dim, in_dim, seq) = (64, 256, PREFILL_GEMM_MIN_SEQ);
-        let fill = |n: usize, phase: f32| -> Vec<f32> {
-            (0..n).map(|i| ((i as f32) * 0.83 + phase).sin()).collect()
-        };
-        let weight =
-            Tensor::from_vec(fill(out_dim * in_dim, 0.0), (out_dim, in_dim), &device).unwrap();
-        let qweight = QTensor::quantize(&weight, GgmlDType::Q4K).unwrap();
-        let hybrid = HybridQMatMul::from_qtensor(qweight).unwrap();
-
-        let x = Tensor::from_vec(fill(seq * in_dim, 1.7), (1, seq, in_dim), &device).unwrap();
-        let gemm = hybrid.forward(&x).unwrap(); // seq >= threshold → GEMM path
-        let quantized = hybrid.quantized.forward(&x).unwrap();
-
-        let diff = (gemm - quantized)
-            .unwrap()
-            .abs()
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .max(0)
-            .unwrap()
-            .to_scalar::<f32>()
-            .unwrap();
-        assert!(diff < 0.5, "GEMM/quantized divergence too large: {diff}");
+    fn rope_rejects_positions_past_the_context() {
+        let rope = RotaryEmbedding::new(8, 16, 10_000.0, &Device::Cpu).unwrap();
+        assert!(rope.rows(15, 1).is_ok());
+        assert!(rope.rows(15, 2).is_err());
     }
 }

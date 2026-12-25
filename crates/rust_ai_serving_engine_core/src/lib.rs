@@ -13,7 +13,7 @@ mod runtime;
 pub use error::{EngineError, Result};
 pub use generation::{
     GenerationConfig, GenerationResult, GenerationStopReason, LogitsSampler, ModelAdapter,
-    TokenDecoder, generate, generate_with,
+    REPETITION_WINDOW, TokenDecoder, generate, generate_with, random_seed,
 };
 pub use hub::HuggingFaceHub;
 pub use manifest::{ModelFormat, ModelKind, ModelManifest};

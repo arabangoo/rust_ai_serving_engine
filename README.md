@@ -37,6 +37,7 @@ chat templates and generation control, HTTP/CLI/Python usage, service integratio
 14. [Build, Features, and Tests](#14-build-features-and-tests)
 15. [Directory Structure](#15-directory-structure)
 16. [License and Model Responsibility](#16-license-and-model-responsibility)
+17. [Changelog](#17-changelog)
 
 ---
 
@@ -49,10 +50,11 @@ Instead of writing a new inference kernel, this engine aims to be the **runtime 
 
 | Principle | Meaning |
 |---|---|
-| **Assemble the kernel, do not build it** | Tensor operations and model implementations come from Candle, Hugging Face's Rust framework. The engine's differentiator is the model lifecycle (register, verify, load, cache, unload) and the serving contract. The one exception is CPU prefill, which has its own hybrid kernel path (below). |
-| **Hybrid prefill plus GQA decode** | Candle's quantized matmul re-dequantizes the entire weight for every prompt token, which makes prefill as slow as decode. For long prompts the engine dequantizes each layer's weights only once and processes them with an f32 matmul (GEMM), while decode keeps the memory-optimal quantized kernel. Attention over a long prompt is also handled by a custom blocked kernel (16 query rows share the K/V reads, computed with an exact online softmax). On a 16-core AVX2 laptop, the first token for a 1,500-character document context drops from 141s to 20s, and 4,000 characters from 97s to 48s. Decode attention likewise uses a custom kernel for GQA models with a high KV sharing ratio (query:KV above 2:1, e.g. Qwen3-4B at 32:8): it reads the KV once and updates every query head in the group, removing redundant reads. |
+| **Assemble the kernels, own the state** | Tensor operations and quantized matmuls come from Candle, Hugging Face's Rust framework. What the engine writes itself is what decides how a local model feels in use: the Qwen3 forward pass, the KV storage and the attention kernel that reads it, prompt reuse, and the model lifecycle. |
+| **Never evaluate the same prompt twice** | The keys and values of recent conversations stay in memory. A prompt that continues one of them, or starts with the same system prompt or document, evaluates only its new tokens. A long prefix can also be stored on disk and picked up by a later process (see [Prompt reuse and snapshots](#prompt-reuse-and-snapshots)). |
+| **Small memory footprint** | Weights are memory-mapped and shared by all conversations, the embedding table is read in quantized form, keys and values are stored once in half precision, and long prompts are evaluated in chunks of 512 tokens. |
 | **The manifest is the contract** | A model file is only executable through a TOML manifest that records its SHA-256 hash, architecture, tokenizer, and chat template. It separates "an executable model" from "just a big file". |
-| **Deterministic generation** | The same model, prompt, seed, and sampling settings produce the same output. A fixed-seed sampler and a deterministic generation loop make regression testing possible. |
+| **Deterministic generation** | The same model, prompt, seed, and sampling settings produce the same output. Pass an explicit `seed` (or `temperature = 0`) to make regression testing possible; without a seed each request draws a fresh one. |
 | **Load once, reuse continuously** | A process-global session cache performs hash verification and model loading only on the first call. It does not re-read several GB per request. |
 | **Pure Rust, zero external runtime** | This is not a wrapper around C++ llama.cpp. It runs as a single binary with no Python, Node.js, or external process, and Python attaches as a PyO3 extension module. |
 
@@ -120,7 +122,7 @@ print(answer)
 ### Rust library
 
 ```rust
-use rust_ai_serving_engine_core::{DevicePreference, GenerationConfig, ModelRegistry, generate};
+use rust_ai_serving_engine_core::{DevicePreference, GenerationConfig, ModelRegistry};
 use rust_ai_serving_engine_models::{ChatMessage, SessionCache};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -129,21 +131,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // First call: hash verification + load / afterwards: reuse the memory-resident session
     let session = cache.get_or_load(&registry, "qwen3-4b", DevicePreference::Auto)?;
-    let mut session = session.lock().unwrap();
-
-    let template = session.chat_template.expect("chat template resolved from manifest");
-    let prompt = template.render(&[ChatMessage {
+    let prompt = session.chat_prompt(&[ChatMessage {
         role: "user".into(),
         content: "What is the capital of France?".into(),
     }])?;
-    let prompt_tokens = session.tokenizer.encode(&prompt, false)?;
 
-    let mut config = GenerationConfig::default();
-    if let Some(eos) = session.eos_token {
-        config.stop_tokens.push(eos); // generation stops automatically at the stop token
-    }
-    let result = generate(session.decoder.as_mut(), &prompt_tokens, &config, || false)?;
-    println!("{}", session.tokenizer.decode(&result.tokens, true)?);
+    let config = GenerationConfig::default();
+    let output = session.generate(
+        &prompt,
+        &config,
+        &[],          // stop strings
+        || false,     // polled between prompt chunks and tokens; true cancels
+        |delta| {     // every printable fragment; false cancels
+            print!("{delta}");
+            true
+        },
+    )?;
+    println!("\n{} ({} of {} prompt tokens reused)",
+        output.finish_reason.as_str(), output.cached_tokens, output.prompt_tokens);
     Ok(())
 }
 ```
@@ -165,9 +170,9 @@ rust-ai-serving-engine-models = { git = "https://github.com/arabangoo/rust_ai_se
 | Crate | Role | Key dependencies |
 |---|---|---|
 | `rust_ai_serving_engine_core` | Manifest, registry, generation loop, sampler, device selection, error contract | `candle-core`, `hf-hub`, `sha2` |
-| `rust_ai_serving_engine_models` | GGUF decoders (Llama, Qwen3), tokenizer, chat templates, session cache | `candle-transformers`, `tokenizers` |
+| `rust_ai_serving_engine_models` | Qwen3 forward pass, KV storage and attention, GGUF loading, Llama decoder, tokenizer, chat templates, text generation, sessions, snapshots | `candle-transformers`, `tokenizers`, `minijinja` |
 | `rust_ai_serving_engine_api` | OpenAI-compatible HTTP API and SSE streaming | `axum`, `tokio` |
-| `rust_ai_serving_engine_cli` | `model`, `runtime`, `serve` command line (binary name `rust-ai-serving-engine`) | `clap` |
+| `rust_ai_serving_engine_cli` | `model`, `runtime`, `serve`, `snapshot`, `bench` command line (binary name `rust-ai-serving-engine`) | `clap` |
 | `rust_ai_serving_engine_python` | PyO3 extension module (module name `rust_ai_serving_engine`) | `pyo3` (abi3) |
 
 ### Feature list
@@ -189,20 +194,29 @@ rust-ai-serving-engine-models = { git = "https://github.com/arabangoo/rust_ai_se
 ```text
 request (HTTP/CLI/Python)
   -> registry: look up the manifest (architecture, tokenizer, template, hash)
-  -> session cache: hash verification + load the decoder and tokenizer, only once
+  -> session cache: hash verification + map the weights, only once
   -> render the chat template -> tokenize
-  -> prefill: evaluate the whole prompt + build the KV cache
-  -> decode: sample a token -> update the KV cache, repeat (stop token, stop string, cancellation check)
-  -> token callback -> send an SSE delta or assemble the completed text
+  -> wait for a generation slot (RASE_PARALLEL, in arrival order)
+  -> pick the conversation or snapshot sharing the longest prefix
+  -> prefill: evaluate the remaining prompt tokens, 512 at a time (cancellation check in between)
+  -> decode: sample a token -> evaluate it, repeat (stop token, stop string, cancellation check)
+  -> text fragment -> send an SSE delta or assemble the completed text
+  -> keep the conversation state for the next request
 ```
 
 The heart of it is the **separation of contracts**. `core` contains no inference backend; it only defines the manifest, the generation loop, and the traits.
-`models` is the Candle implementation of that contract. HTTP, CLI, and Python are just three surfaces over the same `models`.
+`models` is the Candle implementation of that contract. HTTP, CLI, and Python are just three surfaces over the same `models`
+and call the same `ModelSession::generate`.
 
 - **Register**: [`ModelRegistry`](#61-modelregistry-core) hashes the weights and writes the TOML manifest atomically.
 - **Load**: [`SessionCache`](#63-modelsession-and-sessioncache-models) reuses the memory-resident session when the manifest hash matches, and verifies and reloads when it differs.
-- **Generate**: [`generate` / `generate_with`](#62-generation-contract-core) runs the architecture-neutral decode loop. The decoder owns the KV (Key-Value) cache.
-- **Serialize**: concurrent requests for the same model are serialized by the session mutex (the KV cache cannot be shared). Different models generate concurrently.
+- **Generate**: `ModelSession::generate` turns tokens into text on top of the architecture-neutral loop
+  [`generate_with`](#62-generation-contract-core).
+- **Weights and state are separate**: `Qwen3Model` is immutable and shared; everything a conversation adds lives in a
+  `SequenceState`. A session therefore keeps several conversations at once, and branching one off a shared beginning copies
+  almost nothing (KV chunks are shared until written).
+- **Admission**: `RASE_PARALLEL` generations run at a time (default 1, because CPU decoding is bound by memory bandwidth);
+  the others wait in arrival order and can be cancelled while waiting.
 
 ---
 
@@ -261,13 +275,23 @@ pub trait TokenDecoder: Send {
     fn prefill(&mut self, prompt: &[u32]) -> Result<Vec<f32>>;  // init the KV cache + first logits
     fn decode(&mut self, token: u32) -> Result<Vec<f32>>;       // evaluate one token -> next logits
     fn eos_token(&self) -> Option<u32> { None }                 // the stop token declared by the model file
+    fn context_length(&self) -> Option<usize> { None }          // positions the model can address
+    // Prefill that gives up (Ok(None)) when `cancelled` returns true; the default polls once.
+    fn prefill_cancellable(&mut self, prompt, cancelled) -> Result<Option<Vec<f32>>>;
+    fn cached_prompt_tokens(&self) -> usize { 0 }               // prompt tokens the last prefill did not evaluate
+    fn reset(&mut self) {}                                      // forget everything evaluated so far
 }
 
 pub struct GenerationConfig {
     pub max_tokens: usize,        // default 256
     pub temperature: f32,         // default 0.7 (0.0 = greedy selection)
     pub top_k: Option<usize>,     // default Some(40)
-    pub seed: u64,                // default 0 - the same seed gives the same output
+    pub top_p: Option<f32>,       // nucleus sampling, default off
+    pub min_p: Option<f32>,       // drop tokens below this fraction of the best one, default off
+    pub repetition_penalty: f32,  // over the last 64 prompt and generated tokens, 1.0 = off
+    pub presence_penalty: f32,    // over generated tokens, 0.0 = off
+    pub frequency_penalty: f32,   // over generated tokens, per occurrence, 0.0 = off
+    pub seed: u64,                // the same seed gives the same output; random_seed() draws a fresh one
     pub stop_tokens: Vec<u32>,    // generation stops immediately when this token appears
 }
 
@@ -276,6 +300,7 @@ generate(decoder, prompt, &config, cancelled) -> Result<GenerationResult>
 
 // For streaming: on_token is called per token, and returning false stops decoding
 generate_with(decoder, prompt, &config, cancelled, on_token) -> Result<GenerationResult>
+// Both work on tokens. For text, use ModelSession::generate (6.3).
 
 pub struct GenerationResult { pub tokens: Vec<u32>, pub stop_reason: GenerationStopReason }
 pub enum GenerationStopReason { MaxTokens, StopToken, Cancelled }
@@ -284,19 +309,33 @@ pub enum GenerationStopReason { MaxTokens, StopToken, Cancelled }
 ### 6.3 `ModelSession` and `SessionCache` (models)
 
 ```rust
-/// One loaded model: decoder + tokenizer + stop token + chat template.
+/// One loaded model. Every method takes &self; share it with an Arc.
 pub struct ModelSession {
-    pub decoder: Box<dyn TokenDecoder>,
     pub tokenizer: LocalTokenizer,
     pub eos_token: Option<u32>,
     pub chat_template: Option<ChatTemplate>,
+    /* weights, recent conversations, admission */
 }
 ModelSession::load(&manifest, &runtime) -> Result<Self>
+ModelSession::load_with(&manifest, &runtime, SessionOptions, snapshot_folder: Option<PathBuf>) -> Result<Self>
 
-/// Process-global session cache. Key = model id + device.
+fn chat_prompt(&self, messages) -> Result<Vec<u32>>   // render the template and tokenize
+fn chat_prefix(&self, messages) -> Result<Vec<u32>>   // the same without opening the assistant turn
+fn generate(&self, prompt, &config, stop_strings, cancelled, on_text) -> Result<GenerationOutput>
+fn save_snapshot(&self, name, prefix) -> Result<SnapshotInfo>
+fn with_decoder(&self, prompt, cancelled, work) -> Result<Option<T>>   // token-level access
+
+pub struct GenerationOutput {
+    pub text: String,
+    pub finish_reason: FinishReason,   // Stop | Length | Cancelled
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,          // prompt tokens reused instead of evaluated
+    pub completion_tokens: usize,
+}
+
+/// Process-global session cache. Key = store + model id + device.
 SessionCache::new() -> Self
-fn get_or_load(&self, registry, id, device: DevicePreference)
-    -> Result<Arc<Mutex<ModelSession>>>   // reuse if the hash is unchanged, verify and reload if changed
+fn get_or_load(&self, registry, id, device: DevicePreference) -> Result<Arc<ModelSession>>
 fn clear(&self)                            // unload everything (free memory)
 ```
 
@@ -308,6 +347,11 @@ load_gguf_decoder(architecture, weights, &runtime) -> Result<Box<dyn TokenDecode
 
 LlamaGgufDecoder::load(path, &runtime) -> Result<Self>   // Llama/Mistral-compatible GGUF
 Qwen3GgufDecoder::load(path, &runtime) -> Result<Self>   // Qwen3-compatible GGUF
+
+// Several sequences over one set of weights
+let model = Qwen3Model::load(&mut GgufFile::open(path)?, &device, KvDtype::F16)?;
+let mut state = model.new_state();
+let logits = model.forward(&mut state, &tokens, true)?;  // state.truncate(n), state.clone() to branch
 
 LocalTokenizer::from_file(path) -> Result<Self>           // Hugging Face tokenizer.json
 fn encode(&self, text, add_special_tokens: bool) -> Result<Vec<u32>>
@@ -348,7 +392,7 @@ The execution format is GGUF quantized models, and the architecture name selects
 
 | Architecture (`--architecture`) | Decoder | Representative models |
 |---|---|---|
-| `qwen3` | `Qwen3GgufDecoder` (Candle quantized_qwen3) | Qwen3-1.7B, Qwen3-4B-Instruct-2507. Verified end to end with real models: chat completion, SSE streaming, Korean multi-byte characters, and session-cache reuse. Measured decode (16-core hybrid CPU laptop, short context): 1.7B q4 about 40-46 tokens/s, 4B q4 about 20 tokens/s (with the 8-thread decode policy applied). |
+| `qwen3` | `Qwen3Model` (this crate) | Qwen3-1.7B, Qwen3-4B-Instruct-2507. Verified end to end with real models: chat completion, SSE streaming, Korean multi-byte characters, and session-cache reuse. Decode with `bench` on a 4-core laptop (i7-1195G7, Q4_K_M, 256-token prompt): 1.7B 21 tokens/s, 4B 8 tokens/s; prompt evaluation 70 and 28 tokens/s. |
 | `llama` `llama2` `llama3` `mistral` `mixtral` | `LlamaGgufDecoder` (Candle quantized_llama) | Llama 2/3, Mistral, Mixtral instruct family |
 
 Operational notes:
@@ -359,14 +403,18 @@ Operational notes:
 - **Qwen3 hybrid (thinking) models are handled with `/no_think`.** The Qwen3 base editions (0.6B, 1.7B, and so on) are hybrid
   models that emit a `<think>` reasoning block before answering. For CPU serving, the standard approach is to disable reasoning
   by adding Qwen's official soft switch `/no_think` to the system prompt, and this is how the Qwen3-1.7B production run was
-  validated. However, **the engine's ChatML template does not filter out `<think>` blocks, so handling any residual tags is the
+  validated. However, **the engine does not filter `<think>` blocks out of the answer, so handling any residual tags is the
   caller's responsibility.** Even in the `/no_think` state, variants such as an empty block (`<think></think>`), a `</think>`
   with no opening tag, or a duplicated closing tag are observed at the head of the stream, so a caller-side filter is needed.
-  The thinking-removed instruct variants (Qwen3-4B-Instruct-2507 and similar) work with the ChatML template as is, without such
+  The thinking-removed instruct variants (Qwen3-4B-Instruct-2507 and similar) work without such
   handling (verified).
-- **The same model is serialized during generation.** Because the KV cache cannot be shared across requests, it is processed
-  sequentially via the session mutex. Different models generate concurrently. Large multi-user batching is a non-goal of this
-  engine (that is vLLM's domain).
+- **One generation at a time by default.** Conversations share the weights and each keeps its own state, but generations of
+  one model take turns unless `RASE_PARALLEL` is raised. Different models generate concurrently. Large multi-user batching is a
+  non-goal of this engine (that is vLLM's domain).
+- **Prompt reuse, snapshots, memory mapping and half-precision KV apply to Qwen3.** The Llama path still runs on Candle's
+  decoder, which owns its weights and cache: one conversation at a time, evaluated from the start for every request.
+- **Do not rewrite a model file in place while it is loaded.** It is memory-mapped. Windows refuses such writes; elsewhere
+  replace the file by renaming a new one over it. `RASE_MMAP=0` reads weights into memory instead.
 - **The tokenizer uses an external `tokenizer.json`.** If a quantized GGUF repository has no tokenizer.json, download it from the
   original model repository and attach it (`model pull --tokenizer-repo` handles this in one step).
 
@@ -380,8 +428,13 @@ a list of conversation messages into the per-model markup and ends generation au
 ### Template selection rules
 
 1. If the manifest's `chat_template` value (`chatml` | `llama3` | `mistral`) is present, use it.
-2. Otherwise use the architecture default: `qwen3` -> ChatML, `llama3` -> Llama3, `llama`/`llama2`/`mistral`/`mixtral` -> Mistral `[INST]`.
-3. If neither is present, the chat request is refused (the completion API works without a template).
+2. Otherwise use the Jinja template embedded in the GGUF file (`tokenizer.chat_template`), rendered the way Hugging Face
+   does it, including Python string methods. A template that does not compile is skipped.
+3. Otherwise use the architecture default: `qwen3` -> ChatML, `llama3` -> Llama3, `llama`/`llama2`/`mistral`/`mixtral` -> Mistral `[INST]`.
+4. If none applies, the chat request is refused (the completion API works without a template).
+
+An embedded template can reject messages (for example an unknown role); that is reported as a request error (400).
+Tool definitions are not passed to templates yet.
 
 | Template | Markup | Target |
 |---|---|---|
@@ -399,14 +452,48 @@ add it to the stop tokens automatically. The user does not need to know the toke
 ### stop strings
 
 The OpenAI-compatible `stop` (a single string or an array) is supported. When a stop string appears in the generated text,
-only the text up to just before it is returned and generation ends. In streaming, text is held back by the length of the
-stop string, so **a stop string that straddles a chunk boundary does not leak to the client either.**
+only the text up to just before it is returned and generation ends. In streaming, only text that could still become a stop
+string is held back, so **a stop string that straddles a chunk boundary does not leak to the client either.**
 
 ### Sampling
 
 - `temperature = 0.0`: deterministic greedy selection (for regression testing)
-- `temperature > 0` + `top_k`: probability sampling based on a fixed seed (`seed`). The same seed gives the same output
+- `temperature > 0` + `top_k`: probability sampling driven by `seed`. The same seed gives the same output. When the HTTP or Python caller omits `seed`, a random one is drawn per request (before 0.1.7 the default was `0`, so every unseeded request repeated the same text)
+- `top_p` and `min_p` cut the unlikely tail after `top_k`; `repetition_penalty`, `presence_penalty` and `frequency_penalty`
+  apply to the logits before anything else, also with `temperature = 0.0`
 - When a multi-byte character (such as Korean) straddles a token boundary, emission is deferred until it is complete, so a broken character never goes out on the stream
+
+### Prompt reuse and snapshots
+
+Evaluating a prompt is the slow part of answering on a CPU, and prompts repeat: every turn of a chat resends the conversation,
+and questions about a document resend the document. For Qwen3 models the engine keeps what it has already evaluated.
+
+- **In memory, automatic.** After a request, its state stays with the session. The next prompt continues from the longest
+  shared prefix, token by token. If it only shares the beginning with a conversation, it branches off and the original stays.
+  `usage.prompt_tokens_details.cached_tokens` in the HTTP response shows how many tokens were reused.
+- **On disk, explicit.** `snapshot` (CLI) or `save_prompt_snapshot` (Python) evaluates a prefix once and writes its state to
+  `<store>/snapshots/<model id>/<name>.kv`. Any process using that store loads it when a prompt starts with it and memory
+  holds nothing better. A snapshot belongs to one weights hash and `RASE_KV_DTYPE`, is checksummed, and is ignored when it
+  does not match or is damaged. Delete the file to remove it.
+
+```bash
+rust-ai-serving-engine snapshot --id qwen3-4b --name manual --system-file ./manual.txt
+# Chats whose system message is exactly that file now evaluate only the question.
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RASE_PROMPT_CACHE` | 1 | `0` turns reuse off, in memory and from snapshots |
+| `RASE_KV_SEQUENCES` | 4 | idle conversations kept per model |
+| `RASE_KV_BUDGET_MB` | 1024 | memory for idle conversations; the latest is always kept |
+| `RASE_KV_DTYPE` | `f16` | `f32` stores keys and values in full precision at twice the memory |
+| `RASE_PARALLEL` | 1 | generations running at once per model |
+| `RASE_MMAP` | 1 | `0` reads weights into memory instead of mapping the file |
+
+Two things to know. Reused and freshly evaluated prompts give the same logits only up to rounding, so a sampled answer can
+differ between the two; turn reuse off when bit-identical runs matter. And reuse makes a prompt answer faster when someone
+asked something with the same beginning before, which is observable: do not share one server between users who must not learn
+that. A snapshot file contains the prompt in readable form (as token ids); protect it like the document itself.
 
 ### wgpu prefill GEMM offload (experimental, opt-in via RASE_GPU=1)
 
@@ -415,9 +502,9 @@ resident on the GPU per matrix and dequantizes and multiplies inside a WGSL shad
 call would be several GB, which is a loss). Decode is memory-bandwidth bound with no gain on an integrated GPU, so it always
 stays on the CPU.
 
-- **How to enable**: `RASE_GPU=1` (disabled by default). The current f32 shader runs about the same speed as the CPU
-  hybrid GEMM on an integrated GPU, so the default is off. It will switch to on by default once an f16 shader path
-  outperforms the CPU
+- **How to enable**: `RASE_GPU=1` (disabled by default). The f32 shader ran about as fast as the CPU
+  path of 0.1.x on an integrated GPU. The CPU kernels are faster since 0.2.0, and the 60:40 split between GPU and CPU has not
+  been re-measured, so expect a loss unless you measure a gain
 - **Safeguards**: software adapters (WARP, llvmpipe class, DeviceType Cpu) are excluded automatically / on a runtime
   failure (device loss, mapping failure) the whole path falls back to the CPU immediately / dtypes other than Q4_K
   (Q6_K and so on) and GPU-absent environments fall back to the CPU per matrix
@@ -429,13 +516,12 @@ stays on the CPU.
 
 ### Decode thread policy (CANDLE_NUM_THREADS)
 
-The quantized matvec and fused attention of decode (token generation) run over a barrier pool sized by `CANDLE_NUM_THREADS`,
-with static even partitioning. On a hybrid CPU (a mix of performance cores, efficiency cores, and low-power efficiency
+Quantized matmuls and attention run over a barrier pool sized by `CANDLE_NUM_THREADS`. On a hybrid CPU (a mix of performance cores, efficiency cores, and low-power efficiency
 cores), every barrier waits for the slowest core, so the default of using all cores actually halves decode throughput
 (measured on a 16-core Core Ultra 7 255H: Qwen3-4B decode at 16 threads 10 tok/s, 12 threads 20 tok/s. The cliff appears
 at the point where the low-power cores enter the pool).
 
-The engine applies the following defaults on the first model load:
+The engine applies the following defaults at startup: the CLI does it at the top of `main` before any thread exists, and the Python module does it at import. On Windows the first model load applies them too. A Rust embedder on Linux or macOS calls `threading::init_decode_thread_default()` (an `unsafe fn`, because writing the process environment is only sound while no other thread touches it) from single-threaded startup, or sets `CANDLE_NUM_THREADS` itself:
 
 - If `CANDLE_NUM_THREADS` is already set, it is respected as is (the default is not applied)
 - If unset and there are 12 or more physical cores, it is set to `physical cores - 4`. Because decode is memory-bandwidth
@@ -443,8 +529,6 @@ The engine applies the following defaults on the first model load:
   straggler penalty disappears on a hybrid CPU
 - Below 12 physical cores it is left untouched
 
-The prefill path (the f32 matmul of the hybrid GEMM, blocked attention) uses a separate rayon pool
-(`RAYON_NUM_THREADS`, default = all physical cores), so it is unaffected by this policy.
 Thread count only changes the work partition, and the per-output-element computation is the same, so output under the same
 seed is identical regardless of thread count.
 
@@ -479,13 +563,14 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-The response is in OpenAI `chat.completion` format: `choices[0].message.content`, `finish_reason` (`stop` | `length`), and a `usage` token count.
+The response is in OpenAI `chat.completion` format: `choices[0].message.content`, `finish_reason` (`stop` | `length`), and `usage` token counts, including
+`prompt_tokens_details.cached_tokens`.
 
 ### SSE streaming
 
 With `"stream": true`, it streams OpenAI `chat.completion.chunk` as `text/event-stream`.
 The first chunk carries the role, later chunks carry `delta.content`, the last chunk carries `finish_reason`, and the terminator is `data: [DONE]`.
-If the client disconnects, the server stops decoding at the next token boundary (no wasted computation).
+If the client disconnects, streaming or not, the server stops at the next token or prompt chunk, or leaves the queue.
 
 ```bash
 curl -sN http://127.0.0.1:8080/v1/chat/completions \
@@ -499,10 +584,14 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
 |---|---|---|---|
 | `model` | string | required | a registered model id |
 | `messages` / `prompt` | array / string | required | chat / completion |
-| `max_tokens` | int | 256 | |
+| `max_tokens` | int | 256 | clamped to what still fits in the model context; a prompt that fills the context is rejected with 400 |
 | `temperature` | float | 0.7 | 0.0 = deterministic |
 | `top_k` | int | 40 | extension beyond the OpenAI standard |
-| `seed` | int | 0 | fixed-seed reproduction |
+| `top_p` | float | off | nucleus sampling, (0, 1] |
+| `min_p` | float | off | extension; keep tokens at least this fraction as likely as the best one |
+| `repetition_penalty` | float | 1.0 | extension; over the last 64 tokens |
+| `presence_penalty` / `frequency_penalty` | float | 0.0 | over generated tokens |
+| `seed` | int | random per request | pass a value for fixed-seed reproduction |
 | `stop` | string or array | none | stop string. The stop token is always applied separately |
 | `stream` | bool | false | chat completion only |
 
@@ -522,6 +611,8 @@ The binary name is `rust-ai-serving-engine`, and the model store is `--store <fo
 | `model verify` | `<id>` | Re-verify the weight and tokenizer hashes |
 | `runtime probe` | `[--device auto\|cpu\|cuda\|metal]` | Device selection + a real tensor-op smoke test |
 | `serve` | `[--host]` `[--port]` `[--device]` | Start the OpenAI-compatible API server |
+| `snapshot` | `--id` `--name` `--system-file \| --prompt-file` `[--device]` | Evaluate a prompt beginning once and store it (see [Prompt reuse and snapshots](#prompt-reuse-and-snapshots)) |
+| `bench` | `--id` `[--prompt-tokens 64,256,1024]` `[--gen-tokens 32]` `[--repeats 3]` `[--device]` | Measure load time, prefill and decode tokens per second, and the prefill of a follow-up prompt that shares the prefix (medians), and print JSON, including the top logits after prefill for build-to-build comparison |
 
 ```bash
 # Register a local file then verify integrity
@@ -553,7 +644,7 @@ pip install "git+https://github.com/arabangoo/rust_ai_serving_engine"
 ```python
 import rust_ai_serving_engine as engine
 
-engine.__version__                                  # e.g. "0.1.6"
+engine.__version__                                  # e.g. "0.2.0"
 engine.probe_runtime(device="auto")                 # device selection + tensor smoke test
 
 # Model lifecycle (store = the model store folder)
@@ -568,8 +659,10 @@ engine.unload_models()                              # free the entire process ca
 
 # Generation: registered model (resident in the process cache, stop token automatic)
 engine.generate_registered_gguf(store, id, prompt, max_tokens=256,
-                                temperature=0.7, top_k=40, seed=0,
-                                stop_tokens=[], device="auto")
+                                temperature=0.7, top_k=40, seed=None,
+                                stop_tokens=[], device="auto",
+                                top_p=None, min_p=None, repetition_penalty=1.0, stop=[])
+# The four arguments of the last line exist on every generate function.
 
 # Chat generation: template applied automatically
 engine.generate_chat_registered_gguf(store, id,
@@ -579,6 +672,10 @@ engine.generate_chat_registered_gguf(store, id,
 # stops and the partial text so far is returned (other return values such as None continue).
 engine.generate_chat_stream_registered_gguf(store, id, messages, on_delta,
                                             max_tokens=256, ...)
+
+# Evaluate a long beginning once and store it on disk (section 8, prompt snapshots)
+engine.save_prompt_snapshot(store, id, "manual",
+    messages=[{"role": "system", "content": manual_text}])      # or prompt="..."
 
 # Generation: direct file specification (one-off, without the registry)
 engine.generate_llama_gguf(weights_path, tokenizer_path, prompt, ...)
@@ -608,8 +705,8 @@ or GPU offload would gain.
 |---|---|
 | `prefill_calls` / `prefill_tokens` | number of forward calls with sequence length 2 or more / number of prompt tokens processed |
 | `prefill_forward_ns` | total wall-clock of prefill forward (from embedding to logits) |
-| `gemm_dequant_ns` / `gemm_matmul_ns` | dequant / f32 matmul time of the hybrid GEMM path |
-| `attn_blocked_ns` / `attn_flash_ns` | prefill attention kernel time (blocked / candle flash) |
+| `gemm_dequant_ns` / `gemm_matmul_ns` | prefill linear layers: one-off dequantization (only types without a packed kernel) / matmul |
+| `attn_blocked_ns` / `attn_flash_ns` | prefill attention, including KV storage / unused since 0.2.0, always 0 |
 | `decode_steps` / `decode_forward_ns` | number of single-token forwards / wall-clock (for computing decode tok/s) |
 | `decode_matvec_ns` / `decode_attn_ns` | decode quantized matvec / fused attention time |
 
@@ -624,19 +721,19 @@ engine.generate_chat_registered_gguf("./models", "qwen3-4b", [...], max_tokens=2
 p = json.loads(engine.profiling_snapshot(reset=True))
 prefill = p["prefill_forward_ns"] / 1e9
 gemm = (p["gemm_dequant_ns"] + p["gemm_matmul_ns"]) / 1e9
-attn = (p["attn_blocked_ns"] + p["attn_flash_ns"]) / 1e9
+attn = p["attn_blocked_ns"] / 1e9
 print(f"prefill {prefill:.1f}s = GEMM {gemm:.1f}s + attention {attn:.1f}s + etc")
 print(f"decode {p['decode_steps'] / (p['decode_forward_ns'] / 1e9):.1f} tok/s")
 ```
 
 Note: `decode_matvec_ns` counts all sequence-length-1 linear calls, so it also includes the last prefill lm_head call
-(once per call). If decode is several hundred tokens, the error is under 1%.
+(once per prompt). If decode is several hundred tokens, the error is under 1%.
 
 ### Streaming integration recipe
 
 The callback is the raw API. If you need server-sent events (SSE) or a generator, wrap it with a thread and a queue:
 the generation loop runs with the GIL released and grabs the GIL only at the moment of the callback, so it runs
-naturally alongside the host service.
+naturally alongside the host service. Called from the main thread, a generation also stops on Ctrl-C.
 
 ```python
 import queue
@@ -730,7 +827,7 @@ Sharing `SessionCache` via `Arc` loads the model only once in the process.
 
 ```rust
 use std::sync::Arc;
-use rust_ai_serving_engine_core::{DevicePreference, GenerationConfig, ModelRegistry, generate};
+use rust_ai_serving_engine_core::{DevicePreference, GenerationConfig, ModelRegistry};
 use rust_ai_serving_engine_models::SessionCache;
 
 // Once at startup
@@ -741,12 +838,9 @@ let cache = cache.clone();
 let text = tokio::task::spawn_blocking(move || -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let registry = ModelRegistry::open("./models")?;
     let session = cache.get_or_load(&registry, "qwen3-4b", DevicePreference::Auto)?;
-    let mut session = session.lock().unwrap();
-    let tokens = session.tokenizer.encode("The capital of France is", true)?;
-    let mut config = GenerationConfig::default();
-    if let Some(eos) = session.eos_token { config.stop_tokens.push(eos); }
-    let out = generate(session.decoder.as_mut(), &tokens, &config, || false)?;
-    Ok(session.tokenizer.decode(&out.tokens, true)?)
+    let prompt = session.tokenizer.encode("The capital of France is", true)?;
+    let output = session.generate(&prompt, &GenerationConfig::default(), &[], || false, |_| true)?;
+    Ok(output.text)
 }).await??;
 ```
 
@@ -785,10 +879,11 @@ impl TokenDecoder for MyArchDecoder {
 2. **Register the architecture mapping**: add the architecture name to the match in `load_gguf_decoder`.
    The convention is to refuse an unsupported combination with `UnsupportedArchitecture` instead of producing wrong output.
 
-3. **Wire the chat template**: if the existing three are enough, add only a default to `ChatTemplate::for_architecture`,
+3. **Wire the chat template**: the template embedded in the GGUF file is used automatically. If a model lacks one and the bundled three are enough, add only a default to `ChatTemplate::for_architecture`,
    and if new markup is needed, add a variant and a render function (rendering is a pure function, so it is pinned by unit tests).
 
-Two contracts to watch: `prefill` must initialize the KV cache (to prevent contamination from the previous conversation),
+Two contracts to watch: `prefill` must give the result of evaluating the whole prompt from an empty state (anything reused has
+to be a true prefix of it, to prevent contamination from the previous conversation),
 and logits must be returned as a **rank-1 vector** (if Candle forward gives `(batch, vocab)` rank-2, a squeeze is needed;
 this missing step was in fact a fatal bug, caught by a real-model end-to-end test).
 
@@ -817,8 +912,10 @@ cargo check -p rust-ai-serving-engine-python --features python
 maturin build --release          # abi3 wheel in dist/
 ```
 
-The tests deterministically verify the range that works without a model file: the generation loop (stop, cancel), the registry
-(registration, hash-tamper detection, tokenizer linking), the three chat-template renders, and stop-string parsing and hold-back boundaries.
+The tests need no model file. They cover the generation loop, the sampler (against a full-sort reference), the registry, the
+templates, and, on a tiny randomly initialized Qwen3 written to a temporary folder, the whole inference path: attention against
+a naive reference, chunked against whole prompts, reused and snapshot prefixes against fresh evaluation, cancellation,
+concurrent requests, and streaming of multi-byte text.
 
 ### Real-model smoke (manual)
 
@@ -847,20 +944,24 @@ rust_ai_serving_engine/
         error.rs                          # EngineError
     rust_ai_serving_engine_models/
       src/
-        lib.rs                            # load_gguf_decoder, GGUF EOS extraction
+        lib.rs                            # load_gguf_decoder, GGUF metadata helpers
+        gguf.rs                           # GGUF file access, memory-mapped tensors
+        qwen3_model.rs                    # Qwen3 weights, forward pass, SequenceState
+        qwen3_gguf.rs                     # Qwen3 decoder: chunked prefill, prefix reuse
+        kv.rs                             # KV storage (shared chunks, f16/f32) and attention kernel
         llama_gguf.rs                     # Llama/Mistral GGUF decoder
-        qwen3_gguf.rs                     # Qwen3 GGUF decoder
-        qwen3_model.rs                    # Qwen3 forward (hybrid prefill GEMM + blocked attention)
+        generate.rs                       # tokens to text: incremental decoding, stop strings
+        snapshot.rs                       # prompt snapshots on disk
         profiling.rs                      # RASE_PROFILE phase counters (section 11 performance profiling)
         threading.rs                      # decode thread default policy (section 8 decode thread policy)
         gpu_gemm.rs                       # wgpu prefill GEMM offload (section 8, opt-in via RASE_GPU=1)
-        chat.rs                           # ChatTemplate (ChatML, Llama3, Mistral) + render tests
-        session.rs                        # ModelSession / SessionCache
+        chat.rs                           # ChatTemplate: embedded Jinja, ChatML, Llama3, Mistral
+        session.rs                        # ModelSession (conversations, admission) / SessionCache
         tokenizer.rs                      # LocalTokenizer (tokenizer.json)
     rust_ai_serving_engine_api/
       src/lib.rs                          # OpenAI-compatible HTTP API + SSE streaming
     rust_ai_serving_engine_cli/
-      src/main.rs                         # model / runtime / serve commands
+      src/main.rs                         # model / runtime / serve / snapshot / bench commands
     rust_ai_serving_engine_python/
       src/
         lib.rs                            # feature gate
@@ -876,3 +977,73 @@ The engine code is Apache-2.0.
 The licenses of the model weights, tokenizer, and GGUF conversions are separate from the engine. For each model registered in
 the registry, the user must confirm the source and license terms (including whether redistribution is allowed), and for
 commercial distribution include it in a bundle only after confirming the per-model terms.
+
+---
+
+## 17. Changelog
+
+### 0.2.0
+
+Faster prompts, less memory, and prompts that repeat are no longer evaluated again. Measured against 0.1.7 on a 4-core
+laptop (i7-1195G7, 32 GB, Q4_K_M, CPU; single runs on a machine that throttles, so read them as about +-20%):
+
+| Measurement | 0.1.7 | 0.2.0 |
+|---|---|---|
+| 1.7B, 2,048-token prompt | 48.3 s | 25.6 s |
+| 4B, 1,024-token prompt | 57.8 s | 35.7 s |
+| 1.7B, decoding after 2,048 tokens | 11.3 tok/s | 16.8 tok/s |
+| 4B, decoding (three alternating runs) | 5.6-7.8 tok/s | 5.8-9.5 tok/s, no clear difference |
+| Committed memory, 1.7B / 4B runs above | 3.8 / 5.6 GiB | 1.4 / 3.1 GiB |
+| 1.7B, five questions about one 2,000-token document (HTTP) | 286 s | 37 s |
+| of which each question after the first | 48-61 s | 1.4-1.8 s |
+| First question after a restart, document in a snapshot | 68 s | 4 s |
+
+Mapped weights are not part of committed memory: the OS can drop them, but while there is room they stay resident, so the
+working set of the 4B run is 5.4 GiB (0.1.7: 4.6 GiB). Known limit: on x86 CPUs without VNNI, candle's packed matrices
+make single-token matmuls 14-20% slower than the compact ones of 0.1.x (measured with the AVX2 kernels forced).
+
+- **Prompt reuse.** A prompt evaluates only the tokens after the longest prefix it shares with a recent conversation. Several
+  conversations are kept per model, and ones that share only a beginning branch off without copying it.
+- **Prompt snapshots.** The state of a long prefix can be stored on disk and is picked up by later processes.
+- **Weights and conversation state are separate.** `Qwen3Model` is immutable and shared, `SequenceState` belongs to a
+  conversation. Requests no longer hold a lock on the model; they are admitted in order (`RASE_PARALLEL`).
+- **One KV store instead of two**, in chunks that never move, in half precision by default (`RASE_KV_DTYPE=f32` for full).
+  A new attention kernel reads it for prompts and single tokens alike.
+- **Chunked prefill.** Prompts are evaluated 512 tokens at a time, which bounds transient memory, and can be cancelled in
+  between. Disconnecting stops non-streaming HTTP requests too, and a slow SSE reader no longer holds up the model.
+- **Memory-mapped weights** (`RASE_MMAP=0` to turn off) and quantized embedding lookup.
+- **candle 0.11.1.** Its packed quantized kernels beat the dequantize-once GEMM path of 0.1.x at every prompt length
+  measured, so that path now only serves weight types without a packed kernel (such as Q5_K and Q3_K on x86).
+- **Chat templates embedded in GGUF files** are used unless the manifest names one.
+- **Sampling**: `top_p`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`; partial selection instead of
+  sorting the vocabulary for every token. The same seed still picks the same tokens from the same logits.
+- **One text generation path** for HTTP, Python and Rust, decoding incrementally. The Python functions gain stop strings and
+  stop on Ctrl-C.
+- The `onig` C library is gone; tokenizers uses a Rust regex engine.
+
+Breaking changes for Rust users: `SessionCache::get_or_load` returns `Arc<ModelSession>` without a mutex, and
+`ModelSession::decoder` is replaced by `generate` and `with_decoder`; `GenerationConfig` has new fields (use
+`..GenerationConfig::default()`); `ChatTemplate` is no longer `Copy`. The HTTP API and the Python functions stay compatible.
+Logits differ slightly from 0.1.x (other kernels, half-precision KV).
+
+### 0.1.7
+
+Correctness and safety release. Sampled output and long-prompt logits change; greedy output on short prompts does not.
+
+- **RoPE angles are computed in f64.** Checkpoints without `general.dtype` (the common Qwen3 GGUF files) had their
+  position angles computed in half precision: phase errors reached 0.18 rad by position 1,024 and exceeded 1 rad past
+  2,048, and positions from 65,520 on became NaN. The sin/cos table now grows on demand instead of being built for the
+  whole context at load, and two unused f32 copies of it are gone (about 200 MB less for a 262,144-token context).
+- **Requests are bounded by the model context.** `max_tokens` is clamped to the remaining context and never sizes an
+  allocation; a prompt that fills the context returns 400 instead of running past the position table.
+- **HTTP status codes.** An unknown model is 404, a caller error is 400, an engine failure is 500 (everything was 400).
+  Response ids are unique per request, and a failed stream now ends with `[DONE]`.
+- **`seed` defaults to a random value** in the HTTP API and the Python binding (it was `0`). Pass `seed` for
+  reproducible sampling.
+- **Session cache.** A session is reused only while the weights hash, tokenizer, chat template, architecture and the
+  files on disk are unchanged, and concurrent first requests for one model load it once.
+- **Thread default without a data race.** The `CANDLE_NUM_THREADS` default is applied at single-threaded startup
+  (see [Decode thread policy](#decode-thread-policy-candle_num_threads)) instead of from a worker thread.
+- The final decode step of a `max_tokens`-terminated generation is skipped (its logits were never sampled).
+- New `bench` CLI command. CI runs the test suite on Linux and Windows and gates the PyPI release; GPU kernel tests
+  are opt-in (`cargo test -- --ignored`). `LICENSE` file added. Dependencies refreshed within semver ranges.

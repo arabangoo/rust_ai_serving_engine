@@ -10,7 +10,7 @@ use rust_ai_serving_engine_core::{
     EngineError, ModelAdapter, ModelFormat, Result, RuntimeDevice, TokenDecoder,
 };
 
-use crate::gguf_eos_token;
+use crate::{gguf_context_length, gguf_eos_token};
 
 /// Declares the GGUF layout handled by Candle's quantized Llama decoder.
 #[derive(Debug, Default)]
@@ -32,6 +32,7 @@ pub struct LlamaGgufDecoder {
     device: candle_core::Device,
     next_position: usize,
     eos_token: Option<u32>,
+    context_length: Option<usize>,
 }
 
 impl LlamaGgufDecoder {
@@ -43,6 +44,7 @@ impl LlamaGgufDecoder {
             .map_err(|error| EngineError::Candle(error.to_string()))?;
         reader.rewind().map_err(EngineError::Io)?;
         let eos_token = gguf_eos_token(&content);
+        let context_length = gguf_context_length(&content);
         let model = ModelWeights::from_gguf(content, &mut reader, runtime.device())
             .map_err(|error| EngineError::Candle(error.to_string()))?;
 
@@ -51,6 +53,7 @@ impl LlamaGgufDecoder {
             device: runtime.device().clone(),
             next_position: 0,
             eos_token,
+            context_length,
         })
     }
 
@@ -96,5 +99,9 @@ impl TokenDecoder for LlamaGgufDecoder {
 
     fn eos_token(&self) -> Option<u32> {
         self.eos_token
+    }
+
+    fn context_length(&self) -> Option<usize> {
+        self.context_length
     }
 }

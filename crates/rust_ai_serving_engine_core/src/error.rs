@@ -39,6 +39,14 @@ pub enum EngineError {
     #[error("invalid generation configuration: {0}")]
     InvalidGenerationConfig(String),
 
+    #[error(
+        "the prompt has {prompt_tokens} tokens, which does not fit the model context of {context_length} tokens"
+    )]
+    ContextLengthExceeded {
+        prompt_tokens: usize,
+        context_length: usize,
+    },
+
     #[error("model returned invalid logits")]
     InvalidLogits,
 
