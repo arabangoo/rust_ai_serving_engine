@@ -22,7 +22,9 @@ use crate::{
     ChatTemplate, GenerationOutput, GgufTemplate, LocalTokenizer,
     generate::generate_text,
     gguf::GgufFile,
-    gguf_eos_token, is_qwen3,
+    gguf_eos_token,
+    gpu::Accelerator,
+    is_qwen3,
     kv::KvDtype,
     load_gguf_decoder,
     qwen3_gguf::{Qwen3GgufDecoder, candle_error},
@@ -157,6 +159,7 @@ impl SharedModel {
         let shared = best.map_or(0, |(shared, _)| shared);
         if let Some(snapshots) = &self.snapshots
             && let Some(state) = snapshots.best_match(prompt, shared + SNAPSHOT_MIN_GAIN)
+            && let Ok(state) = self.model.adopt(state)
         {
             return state;
         }
@@ -197,6 +200,10 @@ impl SharedModel {
             kept += 1;
         }
         idle.truncate(kept);
+        // Only the conversation most likely to continue keeps its GPU copy.
+        for state in idle.iter_mut().skip(1) {
+            state.release_gpu_copy();
+        }
     }
 }
 
@@ -232,6 +239,19 @@ impl ModelSession {
         options: SessionOptions,
         snapshot_folder: Option<PathBuf>,
     ) -> Result<Self> {
+        let accelerator = || Accelerator::for_runtime(runtime);
+        Self::load_on(manifest, runtime, options, snapshot_folder, accelerator)
+    }
+
+    /// `accelerator` is only asked for by models that can use one, because
+    /// opening a GPU can take seconds.
+    fn load_on(
+        manifest: &ModelManifest,
+        runtime: &RuntimeDevice,
+        options: SessionOptions,
+        snapshot_folder: Option<PathBuf>,
+        accelerator: impl FnOnce() -> std::result::Result<Arc<Accelerator>, String>,
+    ) -> Result<Self> {
         if !matches!(manifest.format, ModelFormat::Gguf) {
             return Err(EngineError::UnsupportedFormat(
                 "only GGUF model bundles are currently executable".to_owned(),
@@ -263,8 +283,9 @@ impl ModelSession {
 
         let (model, eos_token, context_length) = if is_qwen3(architecture) {
             crate::threading::apply_decode_thread_default();
-            let model = Qwen3Model::load(&mut gguf, runtime.device(), options.kv_dtype)
-                .map_err(candle_error)?;
+            let model =
+                Qwen3Model::load_with(&mut gguf, runtime.device(), options.kv_dtype, accelerator())
+                    .map_err(candle_error)?;
             let context_length = Some(model.context_length());
             let snapshots = snapshot_folder.map(|folder| {
                 SnapshotStore::new(folder, manifest.sha256.clone(), model.kv_shape())
@@ -297,6 +318,15 @@ impl ModelSession {
     /// Positions the model can address, when the file declares it.
     pub fn context_length(&self) -> Option<usize> {
         self.context_length
+    }
+
+    /// Whether this model evaluates prompts on a GPU: `active: ...`,
+    /// `fallback(runtime-failure): ...` or `inactive: <reason>`.
+    pub fn gpu_status(&self) -> String {
+        match &self.model {
+            SessionModel::Shared(shared) => shared.model.gpu_status(),
+            SessionModel::Exclusive(_) => "inactive: only Qwen3 models use it".to_owned(),
+        }
     }
 
     /// Renders chat messages and tokenizes the result.
@@ -510,7 +540,7 @@ impl SessionCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ChatMessage, FinishReason, PREFILL_CHUNK};
     use candle_core::{
@@ -529,7 +559,7 @@ mod tests {
     const CONTEXT: u32 = 4096;
 
     /// A randomly initialized two-layer Qwen3 with one token per byte.
-    fn write_model(folder: &Path) {
+    pub(crate) fn write_model(folder: &Path) {
         let device = Device::Cpu;
         let (hidden, ffn, heads, kv_heads, dim) = (256usize, 512usize, 4usize, 2usize, 64usize);
         let mut tensors: Vec<(String, QTensor)> = Vec::new();
@@ -637,11 +667,50 @@ mod tests {
         registry
     }
 
-    fn open(folder: &Path, options: SessionOptions) -> ModelSession {
+    type Accelerated = fn() -> std::result::Result<Arc<Accelerator>, String>;
+
+    fn open_on(
+        folder: &Path,
+        options: SessionOptions,
+        accelerator: impl FnOnce() -> std::result::Result<Arc<Accelerator>, String>,
+    ) -> ModelSession {
         let manifest = registry(folder).get("tiny").unwrap();
-        let runtime = RuntimeDevice::select(DevicePreference::Cpu).unwrap();
+        let runtime = RuntimeDevice::cpu();
         let snapshots = Some(folder.join("snapshots"));
-        ModelSession::load_with(&manifest, &runtime, options, snapshots).unwrap()
+        ModelSession::load_on(&manifest, &runtime, options, snapshots, accelerator).unwrap()
+    }
+
+    /// Runs the listed tests once per way of evaluating the layers.
+    macro_rules! on_every_path {
+        ($($test:ident)*) => {
+            mod candle_path {
+                $(#[test] fn $test() { super::$test(|| Err(String::new())) })*
+            }
+            mod ace_path {
+                $(#[test] fn $test() { super::$test(|| Ok(crate::gpu::tests::without_gpu())) })*
+            }
+            /// `cargo test -- --ignored gpu_path`
+            mod gpu_path {
+                $(#[test]
+                #[ignore = "needs a GPU"]
+                fn $test() { super::$test(|| Ok(crate::gpu::tests::with_gpu())) })*
+            }
+        };
+    }
+
+    on_every_path! {
+        reused_prefixes_give_the_logits_of_a_fresh_evaluation
+        prompt_chunks_do_not_change_the_result
+        conversations_sharing_a_beginning_both_stay_cached
+        idle_conversations_respect_the_memory_budget
+        snapshots_carry_a_prefix_to_another_session
+        a_long_prompt_can_be_cancelled_and_resumed
+        streamed_text_equals_the_returned_and_decoded_text
+        concurrent_requests_on_one_session_do_not_mix
+    }
+
+    fn open(folder: &Path, options: SessionOptions) -> ModelSession {
+        open_on(folder, options, || Err(String::new()))
     }
 
     fn prompt(len: usize, salt: u32) -> Vec<u32> {
@@ -676,16 +745,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reused_prefixes_give_the_logits_of_a_fresh_evaluation() {
+    fn reused_prefixes_give_the_logits_of_a_fresh_evaluation(path: Accelerated) {
         let folder = tempfile::tempdir().unwrap();
-        let session = open(folder.path(), options());
+        let session = open_on(folder.path(), options(), path);
         let uncached = SessionOptions {
             prompt_cache: false,
             ..options()
         };
         let folder = tempfile::tempdir().unwrap();
-        let fresh = open(folder.path(), uncached);
+        let fresh = open_on(folder.path(), uncached, path);
 
         let document = prompt(2 * PREFILL_CHUNK + 77, 0);
         let ask = |question: u32| [document.as_slice(), &prompt(20, question)].concat();
@@ -704,12 +772,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prompt_chunks_do_not_change_the_result() {
+    fn prompt_chunks_do_not_change_the_result(path: Accelerated) {
         let folder = tempfile::tempdir().unwrap();
         write_model(folder.path());
         let mut gguf = GgufFile::open(folder.path().join("tiny.gguf")).unwrap();
-        let model = Qwen3Model::load(&mut gguf, &Device::Cpu, KvDtype::F32).unwrap();
+        let model = Qwen3Model::load_with(&mut gguf, &Device::Cpu, KvDtype::F16, path()).unwrap();
         let tokens = prompt(700, 5);
         let run = |sizes: &[usize]| {
             let mut state = model.new_state();
@@ -729,10 +796,9 @@ mod tests {
         assert_close(&run(&[1, 63, 300, 335, 1]), &whole);
     }
 
-    #[test]
-    fn conversations_sharing_a_beginning_both_stay_cached() {
+    fn conversations_sharing_a_beginning_both_stay_cached(path: Accelerated) {
         let folder = tempfile::tempdir().unwrap();
-        let session = open(folder.path(), options());
+        let session = open_on(folder.path(), options(), path);
         let system = prompt(200, 0);
         let first = [system.as_slice(), &prompt(400, 1)].concat();
         let second = [system.as_slice(), &prompt(400, 2)].concat();
@@ -745,14 +811,13 @@ mod tests {
         assert_eq!(logits(&session, &second_again).1, 600);
     }
 
-    #[test]
-    fn idle_conversations_respect_the_memory_budget() {
+    fn idle_conversations_respect_the_memory_budget(path: Accelerated) {
         let folder = tempfile::tempdir().unwrap();
         let limits = SessionOptions {
             idle_budget_mb: 0,
             ..options()
         };
-        let session = open(folder.path(), limits);
+        let session = open_on(folder.path(), limits, path);
         let (first, second) = (prompt(100, 1), prompt(100, 2));
         logits(&session, &first);
         logits(&session, &second);
@@ -760,20 +825,19 @@ mod tests {
         assert_eq!(logits(&session, &first).1, 0, "older ones are dropped");
     }
 
-    #[test]
-    fn snapshots_carry_a_prefix_to_another_session() {
+    fn snapshots_carry_a_prefix_to_another_session(path: Accelerated) {
         let folder = tempfile::tempdir().unwrap();
         let document = prompt(900, 0);
         let question = [document.as_slice(), &prompt(20, 1)].concat();
         let (want, saved) = {
-            let session = open(folder.path(), options());
+            let session = open_on(folder.path(), options(), path);
             let saved = session.save_snapshot("manual", &document).unwrap();
             assert_eq!(saved.tokens, 900);
             assert!(session.save_snapshot("../escape", &document).is_err());
             (logits(&session, &question).0, saved)
         };
 
-        let restarted = open(folder.path(), options());
+        let restarted = open_on(folder.path(), options(), path);
         let (got, cached) = logits(&restarted, &question);
         assert_eq!(cached, 900);
         assert_close(&got, &want);
@@ -783,16 +847,64 @@ mod tests {
         let middle = bytes.len() / 2;
         bytes[middle] ^= 1;
         std::fs::write(&saved.path, bytes).unwrap();
-        let session = open(folder.path(), options());
+        let session = open_on(folder.path(), options(), path);
         let (got, cached) = logits(&session, &question);
         assert_eq!(cached, 0);
         assert_close(&got, &want);
     }
 
+    /// The GPU disappears in the middle of a prompt, after a turn that used it.
     #[test]
-    fn a_long_prompt_can_be_cancelled_and_resumed() {
+    #[ignore = "needs a GPU"]
+    fn gpu_path_survives_a_lost_device() {
+        let accelerator = crate::gpu::tests::open_gpu();
         let folder = tempfile::tempdir().unwrap();
-        let session = open(folder.path(), options());
+        let healthy = open_on(folder.path(), options(), || {
+            Ok(crate::gpu::tests::cpu(
+                rust_adaptive_compute_engine::Precision::Exact,
+            ))
+        });
+        let session = open_on(folder.path(), options(), || Ok(accelerator.clone()));
+        let first = prompt(200, 0);
+        let second = [first.as_slice(), &prompt(150, 1)].concat();
+        assert_close(&logits(&session, &first).0, &logits(&healthy, &first).0);
+
+        accelerator.lose_at.set(1).unwrap();
+        for prompt in [&second, &prompt(90, 2)] {
+            let (got, cached) = logits(&session, prompt);
+            let (want, same) = logits(&healthy, prompt);
+            assert_eq!(cached, same);
+            assert_close(&got, &want);
+            let status = session.gpu_status();
+            assert!(status.starts_with("fallback(runtime-failure)"), "{status}");
+        }
+    }
+
+    /// A snapshot written on one path is good for the other.
+    #[test]
+    fn snapshots_do_not_depend_on_the_path_that_wrote_them() {
+        let candle: Accelerated = || Err(String::new());
+        let ace: Accelerated = || Ok(crate::gpu::tests::without_gpu());
+        let document = prompt(300, 0);
+        let question = [document.as_slice(), &prompt(20, 1)].concat();
+        for (writer, reader) in [(candle, ace), (ace, candle)] {
+            let folder = tempfile::tempdir().unwrap();
+            let session = open_on(folder.path(), options(), writer);
+            session.save_snapshot("manual", &document).unwrap();
+            let want = logits(&session, &question).0;
+            let session = open_on(folder.path(), options(), reader);
+            let (got, cached) = logits(&session, &question);
+            assert_eq!(cached, 300);
+            // The paths round the activations of a matrix product differently.
+            let scale = want.iter().map(|v| v * v).sum::<f32>();
+            let error: f32 = got.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum();
+            assert!((error / scale).sqrt() < 0.05, "{}", (error / scale).sqrt());
+        }
+    }
+
+    fn a_long_prompt_can_be_cancelled_and_resumed(path: Accelerated) {
+        let folder = tempfile::tempdir().unwrap();
+        let session = open_on(folder.path(), options(), path);
         let tokens = prompt(3 * PREFILL_CHUNK, 0);
         let mut polls = 0;
         let output = session
@@ -813,10 +925,9 @@ mod tests {
         assert_eq!(logits(&session, &tokens).1, 2 * PREFILL_CHUNK);
     }
 
-    #[test]
-    fn streamed_text_equals_the_returned_and_decoded_text() {
+    fn streamed_text_equals_the_returned_and_decoded_text(path: Accelerated) {
         let folder = tempfile::tempdir().unwrap();
-        let session = open(folder.path(), options());
+        let session = open_on(folder.path(), options(), path);
         let mut streamed = String::new();
         let config = GenerationConfig {
             temperature: 1.5,
@@ -939,14 +1050,13 @@ mod tests {
         assert!(!Arc::ptr_eq(&load(), &sessions[0]));
     }
 
-    #[test]
-    fn concurrent_requests_on_one_session_do_not_mix() {
+    fn concurrent_requests_on_one_session_do_not_mix(path: Accelerated) {
         let folder = tempfile::tempdir().unwrap();
         let two = SessionOptions {
             parallel: 2,
             ..options()
         };
-        let session = open(folder.path(), two);
+        let session = open_on(folder.path(), two, path);
         let run = |salt: u32| {
             session
                 .generate(&prompt(80, salt), &greedy(12), &[], || false, |_| true)

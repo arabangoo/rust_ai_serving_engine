@@ -1,12 +1,13 @@
 //! Qwen3 GGUF model: immutable weights shared by any number of sequences.
 //!
 //! Started as a fork of candle-transformers `quantized_qwen3`. The weights
-//! ([`Qwen3Model`]) take `&self`, everything a conversation adds lives in a
-//! [`SequenceState`], and the CPU path uses the attention kernel and KV
-//! storage of [`crate::kv`].
+//! ([`Qwen3Model`]) take `&self` and everything a conversation adds lives in a
+//! [`SequenceState`]. The layers run either on candle's kernels with the
+//! attention and KV storage of [`crate::kv`], or on [`crate::gpu`].
 
 use std::{
     collections::HashSet,
+    io,
     sync::{Arc, PoisonError, RwLock},
 };
 
@@ -15,17 +16,15 @@ use candle_core::{
     quantized::{GgmlDType, QMatMul, QTensor},
 };
 use candle_transformers::{quantized_nn::RmsNorm, utils::repeat_kv};
+use rust_adaptive_compute_engine as ace;
 
 use crate::{
     cpu_ops::silu_mul,
     gguf::GgufFile,
-    gpu_gemm,
+    gpu::{self, Accelerator, GpuLayers},
     kv::{KvDtype, KvStore},
     profiling,
 };
-
-/// Rows from which the opt-in GPU offload takes part in a matmul.
-const GPU_MIN_SEQ: usize = 64;
 
 /// Rows from which matrices without a packed kernel are dequantized once and
 /// multiplied as f32. Measured crossover for Q3_K and Q5_K on AVX512: the
@@ -50,8 +49,6 @@ fn has_packed_kernel(dtype: GgmlDType) -> bool {
 struct HybridQMatMul {
     quantized: QMatMul,
     weight: Arc<QTensor>,
-    /// Lazily uploaded GPU-resident weights (None = 이 행렬은 CPU 경로).
-    gpu_weight: Arc<std::sync::OnceLock<Option<gpu_gemm::GpuWeight>>>,
 }
 
 impl HybridQMatMul {
@@ -59,74 +56,7 @@ impl HybridQMatMul {
         Ok(Self {
             quantized: QMatMul::from_arc(weight.clone())?,
             weight,
-            gpu_weight: Arc::new(std::sync::OnceLock::new()),
         })
-    }
-
-    /// CPU+GPU 하이브리드 분할 프리필 GEMM. 활성값 행(m)을 둘로 갈라 GPU 가
-    /// 앞쪽을, CPU(양자화 커널)가 뒤쪽을 **동시에** 계산한다 — 각자
-    /// 단독으로는 패리티 속도라, 병렬 합산으로 GEMM 벽시계를 절반 근처로
-    /// 내리는 것이 목적. GPU 미가용·비대상 dtype 이면 None(전량 CPU 폴백),
-    /// GPU 런타임 실패 시 그 몫만 CPU 로 재계산해 정확성을 지킨다.
-    fn forward_gpu(&self, x: &Tensor) -> Result<Option<Tensor>> {
-        let Some(ctx) = gpu_gemm::context() else {
-            return Ok(None);
-        };
-        if x.dtype() != candle_core::DType::F32 {
-            return Ok(None);
-        }
-        let gpu_weight = self
-            .gpu_weight
-            .get_or_init(|| ctx.upload_weight(&self.weight));
-        let Some(gpu_weight) = gpu_weight.as_ref() else {
-            return Ok(None);
-        };
-        let (b, l, hidden) = x.dims3()?;
-        let m = b * l;
-        let flat = x.reshape((m, hidden))?.contiguous()?;
-        let (guard, layout) = flat.storage_and_layout();
-        let a: &[f32] = match &*guard {
-            Storage::Cpu(cpu) => {
-                let slice = cpu.as_slice::<f32>()?;
-                &slice[layout.start_offset()..layout.start_offset() + m * hidden]
-            }
-            _ => return Ok(None),
-        };
-
-        // 분할비 60% 는 CPU 몫이 역양자화 GEMM 이던 0.1.x 의 실측값이다. CPU 커널이
-        // 빨라진 0.2.0 에서는 GPU 장비에서 다시 재야 한다.
-        let m_gpu = (m * 3 / 5 / 16) * 16; // GPU 타일(16행) 정렬
-        if m_gpu == 0 {
-            return Ok(None); // 너무 짧은 프리필은 전량 CPU
-        }
-        let probe = profiling::probe();
-        let (gpu_out, cpu_out) = std::thread::scope(|s| {
-            let gpu_task = s.spawn(|| ctx.gemm(gpu_weight, &a[..m_gpu * hidden], m_gpu));
-            // CPU 몫 (뒤쪽 행) — 양자화 커널
-            let cpu_res: Result<Tensor> = (|| {
-                let a_cpu =
-                    Tensor::from_slice(&a[m_gpu * hidden..], (m - m_gpu, hidden), x.device())?;
-                self.quantized.forward(&a_cpu)
-            })();
-            (gpu_task.join(), cpu_res)
-        });
-        let cpu_out = cpu_out?;
-        let n = gpu_weight.out_features();
-        let mut merged = match gpu_out {
-            Ok(Some(v)) => v,
-            _ => {
-                // GPU 몫 실패 → 같은 행을 CPU 로 재계산 (unhealthy 마킹은 gemm 내부)
-                let a_gpu = Tensor::from_slice(&a[..m_gpu * hidden], (m_gpu, hidden), x.device())?;
-                self.quantized
-                    .forward(&a_gpu)?
-                    .flatten_all()?
-                    .to_vec1::<f32>()?
-            }
-        };
-        merged.extend(cpu_out.flatten_all()?.to_vec1::<f32>()?);
-        let tensor = Tensor::from_vec(merged, (b, l, n), x.device())?;
-        gpu_gemm::commit_gpu_probe(probe);
-        Ok(Some(tensor))
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -138,25 +68,19 @@ impl HybridQMatMul {
             profiling::commit(&phases.decode_matvec_ns, probe);
             return out;
         }
-        if x.device().is_cpu() {
-            if seq >= GPU_MIN_SEQ
-                && let Some(out) = self.forward_gpu(x)?
-            {
-                return Ok(out);
-            }
-            if seq >= DEQUANT_MIN_SEQ && !has_packed_kernel(self.weight.dtype()) {
-                let probe = profiling::probe();
-                let w = self.weight.dequantize(x.device())?; // [out, in] f32
-                profiling::commit(&phases.gemm_dequant_ns, probe);
-                let probe = profiling::probe();
-                let (b, l, hidden) = x.dims3()?;
-                let out = x
-                    .reshape((b * l, hidden))?
-                    .matmul(&w.t()?)?
-                    .reshape((b, l, ()));
-                profiling::commit(&phases.gemm_matmul_ns, probe);
-                return out;
-            }
+        if x.device().is_cpu() && seq >= DEQUANT_MIN_SEQ && !has_packed_kernel(self.weight.dtype())
+        {
+            let probe = profiling::probe();
+            let w = self.weight.dequantize(x.device())?; // [out, in] f32
+            profiling::commit(&phases.gemm_dequant_ns, probe);
+            let probe = profiling::probe();
+            let (b, l, hidden) = x.dims3()?;
+            let out = x
+                .reshape((b * l, hidden))?
+                .matmul(&w.t()?)?
+                .reshape((b, l, ()));
+            profiling::commit(&phases.gemm_matmul_ns, probe);
+            return out;
         }
         let probe = profiling::probe();
         let out = self.quantized.forward(x);
@@ -300,6 +224,8 @@ impl RotaryEmbedding {
 enum LayerKv {
     /// CPU: chunked host storage read by the attention kernel.
     Host(KvStore),
+    /// Host storage of [`crate::gpu`], which keeps a copy on the GPU.
+    Mirrored(ace::Sequence),
     /// Other devices: `(keys, values)` shaped `(1, heads, len, dim)`.
     Device(Option<(Tensor, Tensor)>),
 }
@@ -308,6 +234,7 @@ impl LayerKv {
     fn truncate(&mut self, len: usize) -> Result<()> {
         match self {
             Self::Host(store) => store.truncate(len),
+            Self::Mirrored(sequence) => sequence.truncate(len),
             Self::Device(kv) => {
                 *kv = match kv.take() {
                     Some((k, v)) if len > 0 => Some((k.narrow(2, 0, len)?, v.narrow(2, 0, len)?)),
@@ -358,20 +285,45 @@ impl SequenceState {
             .iter()
             .map(|layer| match layer {
                 LayerKv::Host(store) => store.unique_bytes(seen),
+                LayerKv::Mirrored(sequence) => sequence.unique_bytes(seen),
                 LayerKv::Device(_) => 0,
             })
             .sum()
     }
 
-    /// Per-layer host storage, or None when the state lives on a GPU.
-    pub(crate) fn host_layers(&self) -> Option<Vec<&KvStore>> {
-        self.layers
-            .iter()
-            .map(|layer| match layer {
-                LayerKv::Host(store) => Some(store),
-                LayerKv::Device(_) => None,
-            })
-            .collect()
+    /// Frees the GPU copy of keys and values that are also in host memory.
+    /// The next prompt evaluated on the GPU uploads them again.
+    pub fn release_gpu_copy(&mut self) {
+        for layer in &mut self.layers {
+            if let LayerKv::Mirrored(sequence) = layer {
+                sequence.release_gpu_copy();
+            }
+        }
+    }
+
+    /// Whether keys and values can be written out.
+    pub(crate) fn is_in_host_memory(&self) -> bool {
+        let on_device = |layer: &LayerKv| matches!(layer, LayerKv::Device(_));
+        !self.layers.iter().any(on_device)
+    }
+
+    /// Passes all keys and values to `sink`, layer by layer in the order of
+    /// [`KvStore::write_to`], whichever path evaluated them.
+    pub(crate) fn write_to(
+        &self,
+        shape: &KvShape,
+        mut sink: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for layer in &self.layers {
+            match layer {
+                LayerKv::Host(store) => store.write_to(&mut sink)?,
+                LayerKv::Mirrored(sequence) => {
+                    gpu::write_to(sequence, (shape.kv_heads, shape.head_dim), &mut sink)?;
+                }
+                LayerKv::Device(_) => return Err(io::Error::other("not in host memory")),
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn from_host_layers(tokens: Vec<u32>, layers: Vec<KvStore>) -> Self {
@@ -444,6 +396,7 @@ impl AttentionWeights {
                 profiling::commit(counter, probe);
                 Tensor::from_vec(context, (1, l, heads * dim), x.device())?
             }
+            LayerKv::Mirrored(_) => candle_core::bail!("the sequence belongs to another model"),
             LayerKv::Device(stored) => {
                 let (k, v) = match stored.take() {
                     Some((old_k, old_v)) => (
@@ -530,12 +483,20 @@ pub struct KvShape {
     pub dtype: KvDtype,
 }
 
+#[derive(Debug)]
+enum Layers {
+    Candle(Vec<LayerWeights>),
+    Gpu(GpuLayers),
+}
+
 /// Loaded Qwen3 weights. Immutable, so one instance serves every sequence.
 #[derive(Debug)]
 pub struct Qwen3Model {
     /// Looked up in quantized form; shared with `lm_head` for tied models.
     embeddings: Arc<QTensor>,
-    layers: Vec<LayerWeights>,
+    layers: Layers,
+    /// Why the layers do not use a GPU.
+    no_gpu: String,
     norm: RmsNorm,
     lm_head: HybridQMatMul,
     rotary: RotaryEmbedding,
@@ -545,7 +506,20 @@ pub struct Qwen3Model {
 }
 
 impl Qwen3Model {
+    /// Loads a model whose layers run on `device` alone.
     pub fn load(gguf: &mut GgufFile, device: &Device, kv_dtype: KvDtype) -> Result<Self> {
+        let accelerator = Err("not requested".to_owned());
+        Self::load_with(gguf, device, kv_dtype, accelerator)
+    }
+
+    /// Loads a model whose layers use `accelerator` if they can. An error is
+    /// the reason for having none; see [`gpu_status`](Self::gpu_status).
+    pub fn load_with(
+        gguf: &mut GgufFile,
+        device: &Device,
+        kv_dtype: KvDtype,
+        accelerator: std::result::Result<Arc<Accelerator>, String>,
+    ) -> Result<Self> {
         let metadata = |gguf: &GgufFile, key: &str| match gguf.content.metadata.get(key) {
             None => candle_core::bail!("cannot find {key} in metadata"),
             Some(value) => Ok(value.clone()),
@@ -572,9 +546,18 @@ impl Qwen3Model {
         let theta = metadata(gguf, "qwen3.rope.freq_base")?.to_f32()? as f64;
 
         let embeddings = Arc::new(gguf.tensor("token_embd.weight", device)?);
-        let layers = (0..shape.layers)
-            .map(|layer| LayerWeights::load(gguf, device, layer, eps))
-            .collect::<Result<Vec<_>>>()?;
+        let accelerated = accelerator.and_then(|accelerator| {
+            GpuLayers::load(accelerator, gguf, &shape, eps as f32, theta as f32)
+        });
+        let (layers, no_gpu) = match accelerated {
+            Ok(layers) => (Layers::Gpu(layers), String::new()),
+            Err(reason) => {
+                let layers = (0..shape.layers)
+                    .map(|layer| LayerWeights::load(gguf, device, layer, eps))
+                    .collect::<Result<Vec<_>>>()?;
+                (Layers::Candle(layers), reason)
+            }
+        };
         let norm = rms_norm(gguf, device, "output_norm.weight", eps)?;
         // Output projection, falling back to tied embeddings.
         let lm_head = if gguf.content.tensor_infos.contains_key("output.weight") {
@@ -585,6 +568,7 @@ impl Qwen3Model {
         Ok(Self {
             embeddings,
             layers,
+            no_gpu,
             norm,
             lm_head: HybridQMatMul::new(lm_head)?,
             rotary: RotaryEmbedding::new(shape.head_dim, context_length, theta, device)?,
@@ -603,21 +587,47 @@ impl Qwen3Model {
         self.shape
     }
 
+    /// Whether prompts are evaluated on a GPU next to the CPU, and if not,
+    /// why. Starts with the words of [`gpu::status`].
+    pub fn gpu_status(&self) -> String {
+        match &self.layers {
+            Layers::Gpu(layers) => layers.status(),
+            Layers::Candle(_) => format!("inactive: {}", self.no_gpu),
+        }
+    }
+
     /// An empty sequence for this model.
     pub fn new_state(&self) -> SequenceState {
-        let layer = if self.device.is_cpu() {
-            LayerKv::Host(KvStore::new(
-                self.shape.dtype,
-                self.shape.kv_heads,
-                self.shape.head_dim,
-            ))
-        } else {
-            LayerKv::Device(None)
+        let layers = match &self.layers {
+            Layers::Gpu(layers) => layers.sequences().map(LayerKv::Mirrored).collect(),
+            Layers::Candle(layers) if self.device.is_cpu() => {
+                let KvShape {
+                    kv_heads,
+                    head_dim,
+                    dtype,
+                    ..
+                } = self.shape;
+                vec![LayerKv::Host(KvStore::new(dtype, kv_heads, head_dim)); layers.len()]
+            }
+            Layers::Candle(layers) => vec![LayerKv::Device(None); layers.len()],
         };
         SequenceState {
             tokens: Vec::new(),
-            layers: vec![layer; self.shape.layers],
+            layers,
         }
+    }
+
+    /// Makes a state read from disk usable by this model.
+    pub(crate) fn adopt(&self, mut state: SequenceState) -> Result<SequenceState> {
+        if let Layers::Gpu(layers) = &self.layers {
+            for (index, layer) in state.layers.iter_mut().enumerate() {
+                if let LayerKv::Host(store) = layer {
+                    let sequence = layers.import(index, store);
+                    *layer = LayerKv::Mirrored(sequence.map_err(candle_core::Error::wrap)?);
+                }
+            }
+        }
+        Ok(state)
     }
 
     /// Evaluates `tokens` after what `state` already holds. Returns the
@@ -649,39 +659,31 @@ impl Qwen3Model {
             candle_core::bail!("at least one token is required")
         }
         let ids = Tensor::from_slice(tokens, (1, l), &self.device)?;
-        let mut h = self.embeddings.embedding(&ids)?;
-        // The CPU kernel applies causality itself.
-        let mask = if l == 1 || self.device.is_cpu() {
-            None
-        } else {
-            Some(candle_transformers::utils::build_additive_causal_mask(
-                l,
-                offset,
-                None,
-                &self.device,
-                candle_core::DType::F32,
-            )?)
+        let h = self.embeddings.embedding(&ids)?;
+        // The hidden state of the last token, `(1, 1, width)`.
+        let last = match &self.layers {
+            Layers::Candle(layers) => self.run_candle(layers, state, h, offset)?,
+            Layers::Gpu(layers) => {
+                let mut hidden = h.flatten_all()?.to_vec1::<f32>()?;
+                let mut output = Vec::new();
+                for (index, kv) in state.layers.iter_mut().enumerate() {
+                    let LayerKv::Mirrored(sequence) = kv else {
+                        candle_core::bail!("the sequence belongs to another model")
+                    };
+                    layers
+                        .forward(index, sequence, &mut hidden, &mut output)
+                        .map_err(candle_core::Error::wrap)?;
+                }
+                let width = hidden.len() / l;
+                Tensor::from_slice(&hidden[(l - 1) * width..], (1, 1, width), &self.device)?
+            }
         };
-        for (layer, kv) in self.layers.iter().zip(&mut state.layers) {
-            let attended = layer.self_attn.forward(
-                &self.shape,
-                &self.rotary,
-                &layer.ln1.forward(&h)?,
-                mask.as_ref(),
-                offset,
-                kv,
-            )?;
-            h = (h + attended)?;
-            let fed = layer.mlp.forward(&layer.ln2.forward(&h)?)?;
-            h = (h + fed)?;
-        }
         state.tokens.extend_from_slice(tokens);
 
         let logits = if want_logits {
-            let last = self.norm.forward(&h.narrow(1, l - 1, 1)?.contiguous()?)?;
             Some(
                 self.lm_head
-                    .forward(&last)?
+                    .forward(&self.norm.forward(&last)?)?
                     .flatten_all()?
                     .to_vec1::<f32>()?,
             )
@@ -698,6 +700,43 @@ impl Qwen3Model {
             profiling::count(&phases.prefill_tokens, l as u64);
         }
         Ok(logits)
+    }
+
+    /// Runs the layers on candle's kernels.
+    fn run_candle(
+        &self,
+        layers: &[LayerWeights],
+        state: &mut SequenceState,
+        mut h: Tensor,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let l = h.dim(1)?;
+        // The CPU kernel applies causality itself.
+        let mask = if l == 1 || self.device.is_cpu() {
+            None
+        } else {
+            Some(candle_transformers::utils::build_additive_causal_mask(
+                l,
+                offset,
+                None,
+                &self.device,
+                candle_core::DType::F32,
+            )?)
+        };
+        for (layer, kv) in layers.iter().zip(&mut state.layers) {
+            let attended = layer.self_attn.forward(
+                &self.shape,
+                &self.rotary,
+                &layer.ln1.forward(&h)?,
+                mask.as_ref(),
+                offset,
+                kv,
+            )?;
+            h = (h + attended)?;
+            let fed = layer.mlp.forward(&layer.ln2.forward(&h)?)?;
+            h = (h + fed)?;
+        }
+        h.narrow(1, l - 1, 1)?.contiguous()
     }
 }
 

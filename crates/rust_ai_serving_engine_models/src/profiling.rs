@@ -21,7 +21,11 @@ use std::time::Instant;
 /// Read once per process; changing the variable afterwards has no effect.
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("RASE_PROFILE").map(|v| v == "1").unwrap_or(false))
+    *ENABLED.get_or_init(|| {
+        std::env::var("RASE_PROFILE")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
 }
 
 /// Accumulated phase counters (ns unless suffixed otherwise).
@@ -36,9 +40,9 @@ pub struct Phases {
     pub gemm_dequant_ns: AtomicU64,
     /// f32 GEMM step of the hybrid GEMM path.
     pub gemm_matmul_ns: AtomicU64,
-    /// wgpu offloaded GEMM wall time (upload + dispatch + readback).
+    /// Wall time of transformer layers evaluated on the GPU.
     pub gemm_gpu_ns: AtomicU64,
-    /// Number of GEMM calls served by the GPU path.
+    /// Number of layer evaluations on the GPU.
     pub gemm_gpu_calls: AtomicU64,
     /// Blocked causal prefill attention kernel.
     pub attn_blocked_ns: AtomicU64,
@@ -76,7 +80,11 @@ pub fn phases() -> &'static Phases {
 /// Starts a probe. `None` (and therefore no timing cost) when disabled.
 #[inline]
 pub fn probe() -> Option<Instant> {
-    if enabled() { Some(Instant::now()) } else { None }
+    if enabled() {
+        Some(Instant::now())
+    } else {
+        None
+    }
 }
 
 /// Accumulates an optional probe into a counter.

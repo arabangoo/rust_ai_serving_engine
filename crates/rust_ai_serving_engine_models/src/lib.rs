@@ -1,15 +1,16 @@
 //! Local model adapters: GGUF loading, inference and text generation.
 //!
 //! Qwen3 GGUF files run on this crate's own forward pass ([`Qwen3Model`]):
-//! memory-mapped weights shared between conversations, prompt-prefix reuse
-//! and on-disk prompt snapshots. Llama and Mistral GGUF layouts use candle's
-//! quantized Llama decoder, one conversation at a time.
+//! memory-mapped weights shared between conversations, prompt-prefix reuse,
+//! on-disk prompt snapshots, and prompt evaluation on a GPU ([`gpu`]). Llama
+//! and Mistral GGUF layouts use candle's quantized Llama decoder, one
+//! conversation at a time.
 
 mod chat;
 mod cpu_ops;
 mod generate;
 pub mod gguf;
-pub mod gpu_gemm;
+pub mod gpu;
 pub mod kv;
 mod llama_gguf;
 pub mod profiling;

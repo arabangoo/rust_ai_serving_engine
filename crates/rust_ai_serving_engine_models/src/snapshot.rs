@@ -124,17 +124,17 @@ impl SnapshotStore {
                 "snapshot name must contain only ASCII letters, digits, hyphens, or underscores: {name}"
             )));
         }
-        let layers = state.host_layers().ok_or_else(|| {
-            EngineError::InvalidGenerationConfig(
+        if !state.is_in_host_memory() {
+            return Err(EngineError::InvalidGenerationConfig(
                 "prompt snapshots are only supported on the CPU device".to_owned(),
-            )
-        })?;
+            ));
+        }
         fs::create_dir_all(&self.folder)?;
         let path = self.folder.join(format!("{name}.{EXTENSION}"));
         let temporary = self
             .folder
             .join(format!("{name}.{}.tmp", std::process::id()));
-        let written = self.write(&temporary, state.tokens(), &layers);
+        let written = self.write(&temporary, state);
         if let Err(error) = written.and_then(|()| fs::rename(&temporary, &path)) {
             let _ = fs::remove_file(&temporary);
             return Err(error.into());
@@ -146,16 +146,15 @@ impl SnapshotStore {
         })
     }
 
-    fn write(&self, path: &Path, tokens: &[u32], layers: &[&KvStore]) -> io::Result<()> {
+    fn write(&self, path: &Path, state: &SequenceState) -> io::Result<()> {
+        let tokens = state.tokens();
         let mut out = Hashing::new(BufWriter::with_capacity(IO_BUFFER, File::create(path)?));
         out.put(&self.header())?;
         out.put(&(tokens.len() as u32).to_le_bytes())?;
         for token in tokens {
             out.put(&token.to_le_bytes())?;
         }
-        for layer in layers {
-            layer.write_to(|bytes| out.put(bytes))?;
-        }
+        state.write_to(&self.shape, |bytes| out.put(bytes))?;
         let digest = out.hasher.finalize();
         out.inner.write_all(&digest)?;
         out.inner.into_inner()?.sync_all()

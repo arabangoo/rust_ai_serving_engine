@@ -1,17 +1,19 @@
 use std::{
     collections::HashMap,
+    ffi::OsString,
+    path::PathBuf,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::*;
+use pyo3::{prelude::*, sync::GILOnceCell};
 use rust_ai_serving_engine_core::{
     DevicePreference, GenerationConfig, HuggingFaceHub, ModelKind, ModelRegistry, Result,
     RuntimeDevice, random_seed,
 };
 use rust_ai_serving_engine_models::{
-    ChatMessage, LlamaGgufDecoder, LocalTokenizer, ModelSession, SessionCache, generate_text,
+    ChatMessage, LlamaGgufDecoder, LocalTokenizer, ModelSession, SessionCache, generate_text, gpu,
 };
 
 /// Loaded models are cached for the lifetime of the Python process so that
@@ -506,12 +508,51 @@ fn unload_models() -> PyResult<()> {
     Ok(())
 }
 
-/// Reports the wgpu prefill-offload status: "active: <adapter>",
-/// "fallback(runtime-failure): <adapter>", or "inactive" (no usable GPU,
-/// software adapter excluded, or RASE_GPU=0).
+/// Reports whether prompts of supported models can run on a GPU:
+/// "active: <adapter>", "fallback(runtime-failure): <adapter>" after the
+/// device was lost, or "inactive: <reason>". The first call tests the GPU in
+/// a child process, which can take seconds.
 #[pyfunction]
-fn gpu_info() -> PyResult<String> {
-    Ok(rust_ai_serving_engine_models::gpu_gemm::status())
+fn gpu_info(py: Python<'_>) -> String {
+    py.allow_threads(gpu::status)
+}
+
+/// What the child process that tests the GPU calls.
+#[pyfunction]
+fn _probe_child() {
+    gpu::probe_hook();
+}
+
+/// This extension module, whose file the child process loads.
+static MODULE: GILOnceCell<Py<PyModule>> = GILOnceCell::new();
+
+/// A fresh interpreter that loads only this extension module and tests the
+/// GPU, or nothing if there is no interpreter to start.
+///
+/// In a program that embeds or bundles Python, `sys.executable` is that
+/// program. Starting it would open the application a second time.
+fn probe_command(py: Python<'_>) -> PyResult<Vec<OsString>> {
+    const CODE: &str = "import sys, importlib.util as u; \
+        s = u.spec_from_file_location('rust_ai_serving_engine', sys.argv[1]); \
+        m = u.module_from_spec(s); s.loader.exec_module(m); m._probe_child()";
+    let sys = py.import("sys")?;
+    let executable: Option<PathBuf> = sys.getattr("executable")?.extract()?;
+    let (Some(python), Some(module)) = (executable, MODULE.get(py)) else {
+        return Ok(Vec::new());
+    };
+    let is_python = python.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name.starts_with("python")
+    });
+    if !is_python || sys.hasattr("frozen")? {
+        return Ok(Vec::new());
+    }
+    let module: PathBuf = module.bind(py).getattr("__file__")?.extract()?;
+    let mut command = vec![python.into_os_string()];
+    // -I and -S keep files of the current folder and user settings out.
+    command.extend(["-I", "-S", "-c", CODE].map(OsString::from));
+    command.push(module.into_os_string());
+    Ok(command)
 }
 
 /// Returns forward-pass phase counters as a JSON string.
@@ -534,6 +575,8 @@ fn rust_ai_serving_engine(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // other thread touches the environment during import, the same
     // condition under which Python code assigns to `os.environ`.
     unsafe { rust_ai_serving_engine_models::threading::init_decode_thread_default() };
+    let _ = MODULE.set(module.py(), module.clone().unbind());
+    gpu::set_probe_command(|| Python::with_gil(probe_command).unwrap_or_default());
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_function(wrap_pyfunction!(import_model, module)?)?;
     module.add_function(wrap_pyfunction!(pull_model, module)?)?;
@@ -553,5 +596,6 @@ fn rust_ai_serving_engine(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(unload_models, module)?)?;
     module.add_function(wrap_pyfunction!(profiling_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(gpu_info, module)?)?;
+    module.add_function(wrap_pyfunction!(_probe_child, module)?)?;
     Ok(())
 }

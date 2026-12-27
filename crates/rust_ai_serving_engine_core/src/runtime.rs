@@ -19,6 +19,7 @@ pub enum RuntimeDeviceKind {
 pub struct RuntimeDevice {
     kind: RuntimeDeviceKind,
     device: Device,
+    cpu_only: bool,
 }
 
 impl RuntimeDevice {
@@ -27,16 +28,21 @@ impl RuntimeDevice {
             DevicePreference::Cpu => Ok(Self::cpu()),
             DevicePreference::Cuda => Self::cuda(),
             DevicePreference::Metal => Self::metal(),
-            DevicePreference::Auto => Self::cuda()
-                .or_else(|_| Self::metal())
-                .or_else(|_| Ok(Self::cpu())),
+            DevicePreference::Auto => Self::cuda().or_else(|_| Self::metal()).or_else(|_| {
+                Ok(Self {
+                    cpu_only: false,
+                    ..Self::cpu()
+                })
+            }),
         }
     }
 
+    /// The CPU, with nothing left to another device.
     pub fn cpu() -> Self {
         Self {
             kind: RuntimeDeviceKind::Cpu,
             device: Device::Cpu,
+            cpu_only: true,
         }
     }
 
@@ -46,6 +52,12 @@ impl RuntimeDevice {
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Whether the CPU was asked for. After an automatic choice a model may
+    /// still evaluate prompts on a GPU.
+    pub fn is_cpu_only(&self) -> bool {
+        self.cpu_only
     }
 
     pub fn is_accelerated(&self) -> bool {
@@ -72,6 +84,7 @@ impl RuntimeDevice {
         Ok(Self {
             kind: RuntimeDeviceKind::Cuda,
             device,
+            cpu_only: false,
         })
     }
 
@@ -89,6 +102,7 @@ impl RuntimeDevice {
         Ok(Self {
             kind: RuntimeDeviceKind::Metal,
             device,
+            cpu_only: false,
         })
     }
 
@@ -109,12 +123,14 @@ mod tests {
         let device = RuntimeDevice::select(DevicePreference::Cpu).unwrap();
         assert_eq!(device.kind(), RuntimeDeviceKind::Cpu);
         assert!(!device.is_accelerated());
+        assert!(device.is_cpu_only());
         device.smoke_test().unwrap();
     }
 
     #[test]
     fn auto_selection_falls_back_to_a_working_backend() {
         let device = RuntimeDevice::select(DevicePreference::Auto).unwrap();
+        assert!(!device.is_cpu_only());
         device.smoke_test().unwrap();
     }
 }

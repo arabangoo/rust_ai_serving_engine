@@ -3,7 +3,7 @@ use rust_ai_serving_engine_api::{ApiState, init_decode_thread_default, serve};
 use rust_ai_serving_engine_core::{
     DevicePreference, HuggingFaceHub, ModelKind, ModelRegistry, RuntimeDevice, TokenDecoder,
 };
-use rust_ai_serving_engine_models::{ChatMessage, SessionCache, SnapshotInfo, profiling};
+use rust_ai_serving_engine_models::{ChatMessage, SessionCache, SnapshotInfo, gpu, profiling};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 
 #[derive(Debug, Parser)]
@@ -185,6 +185,8 @@ impl From<CliDevicePreference> for DevicePreference {
 }
 
 fn main() -> ExitCode {
+    // A copy of this program tests the GPU; it ends here.
+    gpu::probe_hook();
     let cli = Cli::parse();
     // SAFETY: this is the only thread; the async runtime is built below.
     unsafe { init_decode_thread_default() };
@@ -270,6 +272,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("backend: {:?}", runtime.kind());
                 println!("accelerated: {}", runtime.is_accelerated());
                 println!("tensor_smoke_test: passed");
+                if !runtime.is_cpu_only() && !runtime.is_accelerated() {
+                    println!("prompt_gpu: {}", gpu::status());
+                }
             }
         },
         Command::Serve(args) => {
@@ -407,6 +412,7 @@ fn bench(
         "context_length": context_length,
         "candle_num_threads": std::env::var("CANDLE_NUM_THREADS").ok(),
         "load_seconds": load_seconds,
+        "gpu": session.gpu_status(),
         "profile": profiling::enabled().then_some(profile),
         "results": results,
     }))

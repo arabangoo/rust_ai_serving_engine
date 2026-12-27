@@ -1,7 +1,7 @@
 name: ci
 
-# Build and test every push and pull request. The GPU kernel tests need a
-# real adapter and stay opt-in (`cargo test -- --ignored`).
+# Build and test every push and pull request. The runners have no GPU, so the
+# GPU path runs on a software Vulkan driver.
 on:
   push:
     branches: [main]
@@ -26,3 +26,15 @@ jobs:
         run: cargo test --workspace --locked
       - name: Check Python binding
         run: cargo check -p rust-ai-serving-engine-python --features python --locked
+
+  gpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Test the GPU path
+        run: cargo test -p rust-ai-serving-engine-models --locked -- --ignored gpu_path
+        env:
+          ACE_ALLOW_SOFTWARE: 1

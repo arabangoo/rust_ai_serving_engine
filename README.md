@@ -50,7 +50,8 @@ Instead of writing a new inference kernel, this engine aims to be the **runtime 
 
 | Principle | Meaning |
 |---|---|
-| **Assemble the kernels, own the state** | Tensor operations and quantized matmuls come from Candle, Hugging Face's Rust framework. What the engine writes itself is what decides how a local model feels in use: the Qwen3 forward pass, the KV storage and the attention kernel that reads it, prompt reuse, and the model lifecycle. |
+| **Assemble the kernels, own the state** | Tensor operations and quantized matmuls come from Candle, Hugging Face's Rust framework, and from ACE ([rust_adaptive_compute_engine](https://github.com/arabangoo/rust_adaptive_compute_engine)), our own library of CPU and GPU kernels. What the engine writes itself is what decides how a local model feels in use: the Qwen3 forward pass, the KV storage and the attention kernel that reads it, prompt reuse, and the model lifecycle. |
+| **Use the GPU that is already there** | Long prompts of Qwen3 models run on the GPU, including the one built into most laptop processors, over Vulkan, Direct3D 12 or Metal. There is nothing to install or configure, and without a usable GPU everything runs on the CPU (see [GPU prompt evaluation](#gpu-prompt-evaluation-rase_gpu)). |
 | **Never evaluate the same prompt twice** | The keys and values of recent conversations stay in memory. A prompt that continues one of them, or starts with the same system prompt or document, evaluates only its new tokens. A long prefix can also be stored on disk and picked up by a later process (see [Prompt reuse and snapshots](#prompt-reuse-and-snapshots)). |
 | **Small memory footprint** | Weights are memory-mapped and shared by all conversations, the embedding table is read in quantized form, keys and values are stored once in half precision, and long prompts are evaluated in chunks of 512 tokens. |
 | **The manifest is the contract** | A model file is only executable through a TOML manifest that records its SHA-256 hash, architecture, tokenizer, and chat template. It separates "an executable model" from "just a big file". |
@@ -126,6 +127,9 @@ use rust_ai_serving_engine_core::{DevicePreference, GenerationConfig, ModelRegis
 use rust_ai_serving_engine_models::{ChatMessage, SessionCache};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Lets the GPU self-test run in a copy of this program (section 8)
+    rust_ai_serving_engine_models::gpu::probe_hook();
+
     let registry = ModelRegistry::open("./models")?;
     let cache = SessionCache::new();
 
@@ -170,7 +174,7 @@ rust-ai-serving-engine-models = { git = "https://github.com/arabangoo/rust_ai_se
 | Crate | Role | Key dependencies |
 |---|---|---|
 | `rust_ai_serving_engine_core` | Manifest, registry, generation loop, sampler, device selection, error contract | `candle-core`, `hf-hub`, `sha2` |
-| `rust_ai_serving_engine_models` | Qwen3 forward pass, KV storage and attention, GGUF loading, Llama decoder, tokenizer, chat templates, text generation, sessions, snapshots | `candle-transformers`, `tokenizers`, `minijinja` |
+| `rust_ai_serving_engine_models` | Qwen3 forward pass, KV storage and attention, GGUF loading, Llama decoder, tokenizer, chat templates, text generation, sessions, snapshots, GPU prompt evaluation | `candle-transformers`, `rust_adaptive_compute_engine`, `tokenizers`, `minijinja` |
 | `rust_ai_serving_engine_api` | OpenAI-compatible HTTP API and SSE streaming | `axum`, `tokio` |
 | `rust_ai_serving_engine_cli` | `model`, `runtime`, `serve`, `snapshot`, `bench` command line (binary name `rust-ai-serving-engine`) | `clap` |
 | `rust_ai_serving_engine_python` | PyO3 extension module (module name `rust_ai_serving_engine`) | `pyo3` (abi3) |
@@ -184,7 +188,10 @@ rust-ai-serving-engine-models = { git = "https://github.com/arabangoo/rust_ai_se
 | `metal` | core, models | Apple Silicon GPU execution path | Forwards `candle-core/metal` |
 | **`python`** | python | PyO3 cdylib binding | Enabled automatically by maturin |
 
-> The default (CPU) build requires no external shared library or subprocess. With just the model file and a single binary,
+> `cuda` and `metal` run the whole model on that device through Candle. The GPU prompt evaluation of
+> [section 8](#gpu-prompt-evaluation-rase_gpu) is separate, needs no feature, and is part of every build.
+>
+> The default build requires no external shared library: a graphics driver is used if the system has one. With just the model file and a single binary,
 > it runs in offline and air-gapped environments (Hugging Face download is only needed when using `model pull`).
 
 ---
@@ -198,7 +205,8 @@ request (HTTP/CLI/Python)
   -> render the chat template -> tokenize
   -> wait for a generation slot (RASE_PARALLEL, in arrival order)
   -> pick the conversation or snapshot sharing the longest prefix
-  -> prefill: evaluate the remaining prompt tokens, 512 at a time (cancellation check in between)
+  -> prefill: evaluate the remaining prompt tokens, 512 at a time (cancellation check in between),
+     on the GPU if the model uses one
   -> decode: sample a token -> evaluate it, repeat (stop token, stop string, cancellation check)
   -> text fragment -> send an SSE delta or assemble the completed text
   -> keep the conversation state for the next request
@@ -215,6 +223,9 @@ and call the same `ModelSession::generate`.
 - **Weights and state are separate**: `Qwen3Model` is immutable and shared; everything a conversation adds lives in a
   `SequenceState`. A session therefore keeps several conversations at once, and branching one off a shared beginning copies
   almost nothing (KV chunks are shared until written).
+- **Two sets of layers, one contract**: a Qwen3 model runs its transformer layers either on Candle's kernels or, with a
+  usable GPU, on ACE, which compiles each layer into one kernel for the GPU and one for the CPU over the same keys and
+  values. The choice is made when the model loads. Prompt reuse, snapshots and cancellation work the same on both.
 - **Admission**: `RASE_PARALLEL` generations run at a time (default 1, because CPU decoding is bound by memory bandwidth);
   the others wait in arrival order and can be cancelled while waiting.
 
@@ -324,6 +335,7 @@ fn chat_prefix(&self, messages) -> Result<Vec<u32>>   // the same without openin
 fn generate(&self, prompt, &config, stop_strings, cancelled, on_text) -> Result<GenerationOutput>
 fn save_snapshot(&self, name, prefix) -> Result<SnapshotInfo>
 fn with_decoder(&self, prompt, cancelled, work) -> Result<Option<T>>   // token-level access
+fn gpu_status(&self) -> String                        // "active: ...", "fallback(...): ..." or "inactive: <reason>"
 
 pub struct GenerationOutput {
     pub text: String,
@@ -352,6 +364,9 @@ Qwen3GgufDecoder::load(path, &runtime) -> Result<Self>   // Qwen3-compatible GGU
 let model = Qwen3Model::load(&mut GgufFile::open(path)?, &device, KvDtype::F16)?;
 let mut state = model.new_state();
 let logits = model.forward(&mut state, &tokens, true)?;  // state.truncate(n), state.clone() to branch
+// The same with prompts on the GPU if there is a usable one (section 8)
+let model = Qwen3Model::load_with(&mut gguf, &device, KvDtype::F16, gpu::Accelerator::shared())?;
+model.gpu_status();
 
 LocalTokenizer::from_file(path) -> Result<Self>           // Hugging Face tokenizer.json
 fn encode(&self, text, add_special_tokens: bool) -> Result<Vec<u32>>
@@ -366,6 +381,7 @@ pub enum DevicePreference { Auto, Cpu, Cuda, Metal }   // Auto = CUDA -> Metal -
 RuntimeDevice::select(preference) -> Result<RuntimeDevice>
 fn smoke_test(&self) -> Result<()>     // confirm the backend works with a real tensor op
 fn is_accelerated(&self) -> bool
+fn is_cpu_only(&self) -> bool          // Cpu was asked for; after Auto, prompts may still use a GPU (section 8)
 ```
 
 ### 6.6 Error Types (core)
@@ -392,7 +408,7 @@ The execution format is GGUF quantized models, and the architecture name selects
 
 | Architecture (`--architecture`) | Decoder | Representative models |
 |---|---|---|
-| `qwen3` | `Qwen3Model` (this crate) | Qwen3-1.7B, Qwen3-4B-Instruct-2507. Verified end to end with real models: chat completion, SSE streaming, Korean multi-byte characters, and session-cache reuse. Decode with `bench` on a 4-core laptop (i7-1195G7, Q4_K_M, 256-token prompt): 1.7B 21 tokens/s, 4B 8 tokens/s; prompt evaluation 70 and 28 tokens/s. |
+| `qwen3` | `Qwen3Model` (this crate) | Qwen3-1.7B, Qwen3-4B-Instruct-2507. Verified end to end with real models: chat completion, SSE streaming, Korean multi-byte characters, and session-cache reuse. On a 4-core laptop with its integrated GPU (i7-1195G7, Q4_K_M, 512-token prompt) `bench` measures 1.7B: prompt 360 tokens/s, generation 23 tokens/s; 4B: 160 and 11 tokens/s. See [section 8](#gpu-prompt-evaluation-rase_gpu) for the CPU alone. |
 | `llama` `llama2` `llama3` `mistral` `mixtral` | `LlamaGgufDecoder` (Candle quantized_llama) | Llama 2/3, Mistral, Mixtral instruct family |
 
 Operational notes:
@@ -411,7 +427,7 @@ Operational notes:
 - **One generation at a time by default.** Conversations share the weights and each keeps its own state, but generations of
   one model take turns unless `RASE_PARALLEL` is raised. Different models generate concurrently. Large multi-user batching is a
   non-goal of this engine (that is vLLM's domain).
-- **Prompt reuse, snapshots, memory mapping and half-precision KV apply to Qwen3.** The Llama path still runs on Candle's
+- **Prompt reuse, snapshots, memory mapping, half-precision KV and GPU prompt evaluation apply to Qwen3.** The Llama path still runs on Candle's
   decoder, which owns its weights and cache: one conversation at a time, evaluated from the start for every request.
 - **Do not rewrite a model file in place while it is loaded.** It is memory-mapped. Windows refuses such writes; elsewhere
   replace the file by renaming a new one over it. `RASE_MMAP=0` reads weights into memory instead.
@@ -495,28 +511,66 @@ differ between the two; turn reuse off when bit-identical runs matter. And reuse
 asked something with the same beginning before, which is observable: do not share one server between users who must not learn
 that. A snapshot file contains the prompt in readable form (as token ids); protect it like the document itself.
 
-### wgpu prefill GEMM offload (experimental, opt-in via RASE_GPU=1)
+### GPU prompt evaluation (RASE_GPU)
 
-An experimental path that offloads the quantized linear layer (Q4_K) of prefill to the GPU. It keeps the quantized weights
-resident on the GPU per matrix and dequantizes and multiplies inside a WGSL shader (copying the dequantized f32 on every
-call would be several GB, which is a loss). Decode is memory-bandwidth bound with no gain on an integrated GPU, so it always
-stays on the CPU.
+Evaluating a prompt is matrix work that suits a GPU, even one that shares the memory of a laptop processor. For Qwen3 models
+the engine hands whole transformer layers (attention with its keys and values, feed-forward, and the norms) to ACE
+([rust_adaptive_compute_engine](https://github.com/arabangoo/rust_adaptive_compute_engine)). Prompts run on the GPU over
+Vulkan, Direct3D 12 or Metal. Generated tokens run on the CPU kernels of ACE: a single token is bound by memory bandwidth,
+which an integrated GPU shares with the CPU.
 
-- **How to enable**: `RASE_GPU=1` (disabled by default). The f32 shader ran about as fast as the CPU
-  path of 0.1.x on an integrated GPU. The CPU kernels are faster since 0.2.0, and the 60:40 split between GPU and CPU has not
-  been re-measured, so expect a loss unless you measure a gain
-- **Safeguards**: software adapters (WARP, llvmpipe class, DeviceType Cpu) are excluded automatically / on a runtime
-  failure (device loss, mapping failure) the whole path falls back to the CPU immediately / dtypes other than Q4_K
-  (Q6_K and so on) and GPU-absent environments fall back to the CPU per matrix
-- **Diagnostics**: Python `gpu_info()` returns `active: <adapter>` / `fallback(runtime-failure)` /
-  `inactive`. The profiling counters `gemm_gpu_ns` and `gemm_gpu_calls` measure the offloaded share (see the performance
-  profiling section above)
-- **Numerical characteristics**: the GPU dequant GEMM is not bit-identical to the CPU because of the operation order, but
-  it matches within the logit tolerance (identical greedy-decode output under the same seed was confirmed by measurement)
+| i7-1195G7 with Iris Xe graphics, Q4_K_M | CPU only | With the GPU |
+|---|---|---|
+| 1.7B, first token after 128 / 512 prompt tokens | 1.5 s / 5.2 s | 0.5 s / 1.4 s |
+| 4B, first token after 128 / 512 prompt tokens | 3.3 s / 12.8 s | 1.0 s / 3.2 s |
+| Generation after 512 prompt tokens, 1.7B / 4B | 20 / 8.7 tokens/s | 23 / 11 tokens/s |
+| Loading, 1.7B / 4B | 1.7 s / 2.6 s | 3.5 s / 5.2 s |
+| Committed memory after a 1,024-token prompt, 1.7B / 4B | 1.2 / 3.0 GiB | 2.2 / 4.9 GiB |
+
+Measured with `bench` on a 4-core laptop on AC power, in alternating runs with pauses. The CPU column leaves out the first
+prompt after loading, which takes longer because the weights are prepared then. The laptop throttles when it is hot: a GPU run
+right after a long CPU run took more than twice as long.
+
+It is used without configuration when all of these hold; otherwise the model runs on the CPU as before:
+
+- The device is `auto` and the model does not run on CUDA or Metal through Candle. `--device cpu` never uses the GPU.
+- The processor is x86-64. Elsewhere the CPU kernels of ACE are not vectorized, which would slow down generation.
+- The GPU passes the self-test of ACE. It runs in a child process, so a driver that crashes cannot take the engine down, and
+  is repeated only after an update of the driver or the engine. Software renderers are excluded.
+- On Linux, a Vulkan driver and the loader `libvulkan.so.1` are installed. Minimal container images have neither.
+- The weights are Q4_K, Q6_K or F32 (as in Q4_K_M files), and `RASE_KV_DTYPE` is `f16`.
+- The GPU is faster than the CPU on the layers of this model for a prompt of at most 512 tokens. This is measured while
+  loading, and it sets the prompt length from which the GPU is used.
+
+| `RASE_GPU` | Effect |
+|---|---|
+| unset | Use the GPU if it passes the test and is faster |
+| `0` | Never use the GPU |
+| `1` | Skip the comparison with the CPU and the processor check; the self-test still has to pass |
+
+`runtime probe`, `bench` and the Python function `gpu_info()` show the outcome: `active: <adapter>`, or `inactive:` followed by the
+reason. Things to know:
+
+- **Memory.** The weights are held a second time for the GPU: about 1 GiB more for the 1.7B and 2 GiB more for the
+  4B model above. An integrated GPU takes this from main memory. If the GPU has too little memory, the remaining layers stay on
+  the CPU. About 0.5 GiB stays with the graphics driver after the models are unloaded.
+- **Loading** takes two to three seconds longer. The first load on a machine adds a few seconds for the self-test.
+- **Rounding.** The two kinds of kernels round differently, so the same request can give a different answer with and without
+  the GPU, also at `temperature = 0`. No loss of quality was measurable: at 192 places in a text of
+  12,288 tokens the 1.7B model predicts the next token with a mean loss of 2.364 with the GPU and 2.354 without, a difference
+  of 0.010 with a standard error of 0.026. The prompt length from which the GPU is used is measured once per load and fixed
+  after that, so with prompt reuse off a loaded model repeats itself bit for bit, whatever the thread count. Set `RASE_GPU=0` if answers have to match between machines
+  or restarts.
+- **Failures.** If the GPU is lost while running, the layer is computed again on the CPU and the process stays on the CPU. The
+  request succeeds and the status changes to `fallback(runtime-failure): <adapter>`.
+- **Rust programs** have to call `rust_ai_serving_engine_models::gpu::probe_hook()` as the first statement of `main`. The
+  self-test starts the program a second time, and this call is where that copy does its work and exits. Without it the GPU stays
+  inactive. The CLI and the Python module do this themselves. A program that embeds or bundles Python has no interpreter to
+  start, so there the GPU stays inactive too.
 
 ### Decode thread policy (CANDLE_NUM_THREADS)
 
-Quantized matmuls and attention run over a barrier pool sized by `CANDLE_NUM_THREADS`. On a hybrid CPU (a mix of performance cores, efficiency cores, and low-power efficiency
+Quantized matmuls and attention run over a pool sized by `CANDLE_NUM_THREADS`, on Candle and on ACE. On a hybrid CPU (a mix of performance cores, efficiency cores, and low-power efficiency
 cores), every barrier waits for the slowest core, so the default of using all cores actually halves decode throughput
 (measured on a 16-core Core Ultra 7 255H: Qwen3-4B decode at 16 threads 10 tok/s, 12 threads 20 tok/s. The cliff appears
 at the point where the low-power cores enter the pool).
@@ -609,10 +663,10 @@ The binary name is `rust-ai-serving-engine`, and the model store is `--store <fo
 | `model list` | | List registered models |
 | `model inspect` | `<id>` | Print the manifest TOML |
 | `model verify` | `<id>` | Re-verify the weight and tokenizer hashes |
-| `runtime probe` | `[--device auto\|cpu\|cuda\|metal]` | Device selection + a real tensor-op smoke test |
+| `runtime probe` | `[--device auto\|cpu\|cuda\|metal]` | Device selection, a real tensor-op smoke test, and whether prompts can use a GPU |
 | `serve` | `[--host]` `[--port]` `[--device]` | Start the OpenAI-compatible API server |
 | `snapshot` | `--id` `--name` `--system-file \| --prompt-file` `[--device]` | Evaluate a prompt beginning once and store it (see [Prompt reuse and snapshots](#prompt-reuse-and-snapshots)) |
-| `bench` | `--id` `[--prompt-tokens 64,256,1024]` `[--gen-tokens 32]` `[--repeats 3]` `[--device]` | Measure load time, prefill and decode tokens per second, and the prefill of a follow-up prompt that shares the prefix (medians), and print JSON, including the top logits after prefill for build-to-build comparison |
+| `bench` | `--id` `[--prompt-tokens 64,256,1024]` `[--gen-tokens 32]` `[--repeats 3]` `[--device]` | Measure load time, prefill and decode tokens per second, and the prefill of a follow-up prompt that shares the prefix (medians), and print JSON, including whether the GPU was used and the top logits after prefill for build-to-build comparison |
 
 ```bash
 # Register a local file then verify integrity
@@ -644,7 +698,7 @@ pip install "git+https://github.com/arabangoo/rust_ai_serving_engine"
 ```python
 import rust_ai_serving_engine as engine
 
-engine.__version__                                  # e.g. "0.2.0"
+engine.__version__                                  # e.g. "0.3.0"
 engine.probe_runtime(device="auto")                 # device selection + tensor smoke test
 
 # Model lifecycle (store = the model store folder)
@@ -683,7 +737,7 @@ engine.generate_llama_gguf(weights_path, tokenizer_path, prompt, ...)
 # Performance profiling: forward-pass phase counters (see the "Performance profiling" section below)
 engine.profiling_snapshot(reset=True)               # JSON string
 
-# wgpu prefill offload status (section 8 wgpu): "active: <adapter>" | "inactive"
+# Can prompts run on a GPU (section 8)? "active: <adapter>", "fallback(runtime-failure): <adapter>" or "inactive: <reason>"
 engine.gpu_info()
 ```
 
@@ -692,14 +746,16 @@ engine.gpu_info()
 A diagnostic surface that aggregates the per-phase time of the forward pass in nanosecond counters.
 It decomposes prefill into "quantized linear GEMM work" and "attention kernel work", and decode into "quantized matvec"
 and "fused attention", so you can judge numerically, before writing any code, the upper bound of what kernel optimization
-or GPU offload would gain.
+would gain.
 
 - **How to enable**: set the environment variable `RASE_PROFILE=1` before the process starts. It is read only once per
   process, so changing it during a run has no effect. When off (the default) it does not even set up the timers, so the
   inference path cost is zero, and measurement does not affect output (the same seed gives the same output whether on or off).
 - **How to read**: `profiling_snapshot(reset=True)` returns all counters as a JSON string.
   `reset=True` zeroes them after reading, so the gap between successive calls is the measurement window.
-- **Scope**: the CPU path of the Qwen3 GGUF decoder. On other decoders and devices the counters stay at 0.
+- **Scope**: the Qwen3 GGUF decoder. With an active GPU the layers are compiled as a whole, so only the totals, the
+  `gemm_gpu` counters and the output layer are recorded; `RASE_GPU=0` gives the full breakdown. On other decoders the counters
+  stay at 0.
 
 | Counter | Meaning |
 |---|---|
@@ -709,6 +765,7 @@ or GPU offload would gain.
 | `attn_blocked_ns` / `attn_flash_ns` | prefill attention, including KV storage / unused since 0.2.0, always 0 |
 | `decode_steps` / `decode_forward_ns` | number of single-token forwards / wall-clock (for computing decode tok/s) |
 | `decode_matvec_ns` / `decode_attn_ns` | decode quantized matvec / fused attention time |
+| `gemm_gpu_ns` / `gemm_gpu_calls` | time and number of layer evaluations on the GPU |
 
 ```python
 import json
@@ -830,6 +887,9 @@ use std::sync::Arc;
 use rust_ai_serving_engine_core::{DevicePreference, GenerationConfig, ModelRegistry};
 use rust_ai_serving_engine_models::SessionCache;
 
+// First statement of main, for GPU prompt evaluation (section 8)
+rust_ai_serving_engine_models::gpu::probe_hook();
+
 // Once at startup
 let cache = Arc::new(SessionCache::new());
 
@@ -903,6 +963,7 @@ If you clone this repository, you must build it once with a **Rust toolchain (st
 # Build and test the whole workspace
 cargo build --release
 cargo test --workspace
+cargo test -p rust-ai-serving-engine-models -- --ignored gpu_path   # needs a GPU
 cargo clippy --all-targets
 
 # Confirm the Python extension gate compiles
@@ -915,7 +976,8 @@ maturin build --release          # abi3 wheel in dist/
 The tests need no model file. They cover the generation loop, the sampler (against a full-sort reference), the registry, the
 templates, and, on a tiny randomly initialized Qwen3 written to a temporary folder, the whole inference path: attention against
 a naive reference, chunked against whole prompts, reused and snapshot prefixes against fresh evaluation, cancellation,
-concurrent requests, and streaming of multi-byte text.
+concurrent requests, and streaming of multi-byte text. The session tests run on Candle's kernels and on the CPU kernels of
+ACE, and with `--ignored gpu_path` on a real GPU. CI runs those on a software Vulkan driver (`ACE_ALLOW_SOFTWARE=1`).
 
 ### Real-model smoke (manual)
 
@@ -954,7 +1016,7 @@ rust_ai_serving_engine/
         snapshot.rs                       # prompt snapshots on disk
         profiling.rs                      # RASE_PROFILE phase counters (section 11 performance profiling)
         threading.rs                      # decode thread default policy (section 8 decode thread policy)
-        gpu_gemm.rs                       # wgpu prefill GEMM offload (section 8, opt-in via RASE_GPU=1)
+        gpu.rs                            # Qwen3 layers on ACE: prompts on the GPU (section 8)
         chat.rs                           # ChatTemplate: embedded Jinja, ChatML, Llama3, Mistral
         session.rs                        # ModelSession (conversations, admission) / SessionCache
         tokenizer.rs                      # LocalTokenizer (tokenizer.json)
@@ -981,6 +1043,25 @@ commercial distribution include it in a bundle only after confirming the per-mod
 ---
 
 ## 17. Changelog
+
+### 0.3.0
+
+Long prompts of Qwen3 models run on the GPU, also on the integrated GPU of a laptop. On a 4-core laptop the first token after
+a 512-token prompt comes after 3.2 s instead of 12.8 s with a 4B model, and after 1.4 s instead of 5.2 s with a 1.7B model.
+
+- **GPU prompt evaluation, on by default.** Whole transformer layers run on ACE ([rust_adaptive_compute_engine](https://github.com/arabangoo/rust_adaptive_compute_engine))
+  with one set of keys and values for the GPU and the CPU. Requirements, memory use and the ways to turn it off are in
+  [GPU prompt evaluation](#gpu-prompt-evaluation-rase_gpu). Prompt reuse, branching, snapshots and cancellation work
+  unchanged, and snapshot files of 0.2.0 stay valid.
+- **The GPU is tested in a child process first.** A driver that crashes no longer ends the engine.
+- **`runtime probe` and `bench` report the GPU**, and `gpu_info()` gives the reason when it is not used.
+- The experimental GPU path of 0.1.x and 0.2.0 is gone. It covered only the Q4_K matrix products and was off by default.
+
+What changes for existing users: loading takes longer and uses more memory when a GPU is active, and answers can differ from
+0.2.0 by rounding; `RASE_GPU=0` restores the behavior of 0.2.0. `RASE_GPU=1` used to turn the experimental path on and now
+skips the comparison with the CPU. `gpu_info()` returns `inactive: <reason>` instead of `inactive`. For Rust users the module
+`gpu_gemm` is replaced by `gpu`, and `main` has to call `gpu::probe_hook()` for the GPU to be used. The HTTP API, the CLI
+arguments and the other Python functions are unchanged.
 
 ### 0.2.0
 

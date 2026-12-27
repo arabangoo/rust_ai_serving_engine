@@ -7,6 +7,7 @@ use rust_ai_serving_engine_core::{
 use crate::{
     gguf::GgufFile,
     gguf_eos_token,
+    gpu::Accelerator,
     kv::KvDtype,
     qwen3_model::{Qwen3Model, SequenceState},
 };
@@ -48,8 +49,13 @@ impl Qwen3GgufDecoder {
     pub fn load(path: impl AsRef<Path>, runtime: &RuntimeDevice) -> Result<Self> {
         let mut gguf = GgufFile::open(path).map_err(candle_error)?;
         let eos_token = gguf_eos_token(&gguf.content);
-        let model = Qwen3Model::load(&mut gguf, runtime.device(), KvDtype::from_env())
-            .map_err(candle_error)?;
+        let model = Qwen3Model::load_with(
+            &mut gguf,
+            runtime.device(),
+            KvDtype::from_env(),
+            Accelerator::for_runtime(runtime),
+        )
+        .map_err(candle_error)?;
         let model = Arc::new(model);
         let state = model.new_state();
         Ok(Self::resume(model, state, eos_token))

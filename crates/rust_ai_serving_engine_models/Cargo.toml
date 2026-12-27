@@ -1,6 +1,6 @@
 ﻿[package]
 name = "rust-ai-serving-engine-models"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -23,9 +23,8 @@ candle-core.workspace = true
 candle-nn.workspace = true
 candle-transformers.workspace = true
 num_cpus = "1"
-pollster = "0.4"
 rayon.workspace = true
-wgpu = "30"
+rust_adaptive_compute_engine = { git = "https://github.com/arabangoo/rust_adaptive_compute_engine", tag = "v0.5.0" }
 rust-ai-serving-engine-core = { path = "../rust_ai_serving_engine_core" }
 serde.workspace = true
 sha2.workspace = true
